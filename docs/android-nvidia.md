@@ -14,7 +14,26 @@ NVIDIAドライバーと同じバージョンのNVIDIA Xorgモジュールがあ
 
 外部と通信するには「インターネット設定」で個別NATを有効にするか、外部接続が有効なトポロジーに接続します。個別NATではDockerの組み込みDNSを使います。トポロジーに所属する場合は、Dockerの `dns` 設定でセグメントのルーターを指定します。いずれもDockerが生成した `/etc/resolv.conf` からAndroid Emulatorが自動検出します。作成済みの標準Androidは停止してから起動すると、データを保持したまま更新されます。
 
-## ADBからAPKをインストールする
+## APKをインストールする
+
+Androidを起動し、管理画面のAndroidカードか端末コンソールで「APKをインストール」を開きます。単体の `.apk` ファイル（512 MiB以下）を選び、「インストール」を押します。同じ署名の既存アプリをデータを保持して更新するときは「既存アプリを更新する」を選びます。
+
+MCPでは `vm_inventory` でAndroidの `endpoint_id` を確認して、次のツールを使います。stdioと認証付きSSEで同じ手順です。
+
+1. `android_apk_begin(endpoint_id, filename, size)` にファイル名とファイルサイズをバイト単位で渡します。
+2. `file_write_chunk(endpoint_id, transfer_id, offset, data_base64)` で、`max_chunk` 以下のデータを順番に送ります。`offset` は最初が `0` で、次回は `next_offset` を使います。進捗は `file_status(endpoint_id, transfer_id)` で確認できます。
+3. `android_install_apk(endpoint_id, transfer_id)` を呼びます。更新するときは `replace: true` を渡します。アップロード済みのAPKは、成功後または中止時に `file_discard(endpoint_id, transfer_id)` で削除します。
+
+手元のファイルをコマンドから送る場合は、同じMCPツールを使う付属のクライアントも利用できます。Dockerホスト上で実行するときは `--ssh` を省きます。
+
+```sh
+uv run --locked --project console/mcp python console/mcp/files.py \
+  --ssh vm-host install-apk <端末ID> ./app.apk
+```
+
+更新時は `--replace` を追加します。
+
+### DockerホストでADBを直接使う
 
 Dockerホストで端末を起動し、管理画面または `vm_inventory` でAndroidの端末IDを確認します。`<端末ID>` を置き換え、インストールするAPKを指定します。
 

@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/ui/session_controls.css">
   <script type="module" src="/ui/session_controls.js"></script>
   <link rel="stylesheet" href="/ui/walkthrough.css">
+  <link rel="stylesheet" href="/ui/apk_install.css">
 </head>
 <body>
   <header class="session-header"><strong data-session-name>Android</strong><span id="status" role="status">接続中</span><div data-session-controls role="group" aria-label="共通のコンソール操作"></div></header>
@@ -33,6 +34,7 @@
         <button type="button" data-key="AudioVolumeDown" disabled>音量 −</button>
         <button type="button" data-key="AudioVolumeUp" disabled>音量 ＋</button>
       </div>
+      <div class="button-group"><button type="button" id="apk-install">APKをインストール</button></div>
       <section id="media-controls"></section>
     </aside>
   </main>

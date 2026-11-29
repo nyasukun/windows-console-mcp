@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 import subprocess
+import tempfile
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
@@ -12,6 +13,7 @@ import grpc
 from aiohttp import web
 
 import android_access
+import android_apk
 import endpoint_access as access
 import endpoint_media as media
 import browser_extensions as extensions
@@ -93,6 +95,31 @@ def install(app, manager):
             raise web.HTTPNotFound(text=str(exc)) from exc
         return web.json_response({key: item[key] for key in ('id', 'name', 'kind') if key in item},
                                  headers={'Cache-Control': 'no-store'})
+
+    async def install_android_apk(request):
+        if request.content_type != 'application/octet-stream':
+            raise web.HTTPUnsupportedMediaType()
+        endpoint_id = request.match_info['endpoint_id']
+        name = request.query.get('filename')
+        replace = request.query.get('replace', '0')
+        try:
+            android_apk.validate(name, request.content_length)
+            if replace not in ('0', '1'):
+                raise ValueError('既存アプリを更新するか指定してください')
+            access.service_socket(manager, endpoint_id, 'android')
+            size = 0
+            with tempfile.TemporaryFile(dir=manager.endpoint_dir(endpoint_id)) as apk:
+                async for chunk in request.content.iter_chunked(1024 * 1024):
+                    size += len(chunk)
+                    if size > android_apk.MAX_BYTES:
+                        raise web.HTTPRequestEntityTooLarge(max_size=android_apk.MAX_BYTES, actual_size=size)
+                    await asyncio.to_thread(apk.write, chunk)
+                result = await android_apk.install(manager, endpoint_id, name, apk, size, replace == '1')
+            return web.json_response(result, status=201)
+        except ValueError as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+        except (OSError, RuntimeError) as exc:
+            return web.json_response({'error': str(exc)}, status=409)
 
     async def android_display(request, *, readonly=False):
         endpoint_id = request.match_info['endpoint_id']
@@ -428,6 +455,7 @@ def install(app, manager):
     app.router.add_post(base + '/browser/tabs/{tab_id}/history', history)
     app.router.add_get(base + '/browser/display/{tab_id}', display)
     app.router.add_get(base + '/android/display', android_display)
+    app.router.add_post(base + '/android/apk', install_android_apk)
     for scope in (ENDPOINT_SCOPE, CHROME_TAB_SCOPE):
         app.router.add_get('/api' + scope + '/walkthrough', walkthroughs.events)
     app.router.add_get(base + '/media', media_info)

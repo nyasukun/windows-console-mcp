@@ -1,3 +1,4 @@
+import {openApkInstaller} from './apk_install.js';
 import {openAgentGuide as loadAgentGuide} from './agent_guide.js';
 import {startupLogs} from './startup_logs.js';
 import {fileTransferServices, makeDeviceDraggable, topologyEditor, topologyGraph} from './topology.js';
@@ -353,6 +354,9 @@ function renderEndpoints(topologies) {
     const buttons = element('div', undefined, 'actions');
     const path = resourcePath(item);
     if (item.status === 'running') buttons.append(consoleLinkFor(item));
+    if (item.status === 'running' && item.kind === 'android') {
+      buttons.append(action('APKをインストール', () => openApkInstaller(item.id, item.name)));
+    }
     if (['running', 'paused', 'restarting'].includes(item.status)) {
       buttons.append(action('停止', () => operate(path + '/stop', 'POST', {}, {
         progress: item.name + ' を停止しています…'

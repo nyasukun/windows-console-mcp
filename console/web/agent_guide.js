@@ -94,7 +94,7 @@ function bindGuide(guide) {
       const operation = vm.kind === 'browser'
         ? 'browser_tabs でタブ一覧を調べ、私が指定したタブの画面は browser_screen で確認してください。音声とカメラの接続先は container_media で確認し、マイク・カメラのURLには対象タブの tab_id を指定してください。'
         : vm.kind === 'android'
-          ? 'android_screen で画面を確認し、必要に応じて android_input と android_swipe で操作してください。音声とカメラの接続先は container_media で確認してください。'
+          ? 'android_screen で画面を確認し、必要に応じて android_input と android_swipe で操作してください。APKを渡した場合は android_apk_begin、file_write_chunk、android_install_apk を使ってください。音声とカメラの接続先は container_media で確認してください。'
           : 'linux_exec で uname -a を実行し、SSH接続とLinuxの状態を確認してください。';
       const demo = vm.kind === 'linux' ? '' : '\nデモでは console_demo_show と console_demo_clear に同じ endpoint_id' +
         (vm.kind === 'browser' ? ' と対象タブの tab_id' : '') + ' を指定してください。';

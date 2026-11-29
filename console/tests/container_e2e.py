@@ -9,6 +9,7 @@ import re
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -189,6 +190,72 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(os.getenv('WINDOWS_ANDROID_E2E') == '1', 'requires the NVIDIA Android image')
     async def test_android_walkthrough_and_demo_stream(self):
         await self.verify_endpoint_walkthrough('android')
+
+    @unittest.skipUnless(os.getenv('WINDOWS_ANDROID_E2E') == '1', 'requires the NVIDIA Android image')
+    async def test_android_apk_install_from_web_and_mcp(self):
+        item = await self.tool('container_create', name='APK fixture', kind='android')
+        endpoint_id = item['id']
+        await self.tool('container_start', endpoint_id=endpoint_id)
+        adb = ('docker', 'exec', '--user', '1300:1301', '--env', 'HOME=/home/androidusr',
+               self.manager.endpoint_name(endpoint_id), 'adb')
+
+        async def android(*args, timeout=25):
+            return await asyncio.to_thread(subprocess.check_output, (*adb, *args), timeout=timeout)
+
+        await android('wait-for-device', timeout=50)
+        async with asyncio.timeout(45):
+            while (await android('shell', 'getprop', 'sys.boot_completed')).strip() != b'1':
+                await asyncio.sleep(.5)
+        package = 'test.windowsconsole.apkinstall'
+        build = r"""
+            work=$(mktemp -d)
+            cat > "$work/AndroidManifest.xml" <<'MANIFEST'
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.windowsconsole.apkinstall">
+              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+              <application android:hasCode="false" android:label="Console APK fixture" />
+            </manifest>
+            MANIFEST
+            tools=/opt/android/build-tools/36.0.0
+            "$tools/aapt" package -f -M "$work/AndroidManifest.xml" -I /opt/android/platforms/android-34/android.jar \
+                -F "$work/unsigned.apk"
+            keytool -genkeypair -keystore "$work/test.p12" -storepass test-only -keypass test-only \
+                -keyalg RSA -alias fixture -dname "CN=APK test fixture" >/dev/null 2>&1
+            "$tools/apksigner" sign --ks "$work/test.p12" --ks-pass pass:test-only \
+                --out "$work/fixture.apk" "$work/unsigned.apk"
+            cat "$work/fixture.apk"
+        """
+        # Keep the heredoc delimiter at column zero after removing Python indentation.
+        from textwrap import dedent
+        apk = await asyncio.to_thread(subprocess.check_output, (*adb[:-1], 'sh', '-ec', dedent(build)), timeout=40)
+        page = self.page
+        await page.goto(self.base + '/vms/')
+        await self.card(item['name']).get_by_role('button', name='APKをインストール').click()
+        dialog = page.get_by_role('dialog', name='APKをインストール')
+        await dialog.get_by_label('APKファイル').set_input_files(
+            {'name': 'fixture.apk', 'mimeType': 'application/vnd.android.package-archive', 'buffer': apk})
+        await expect(dialog.get_by_label('既存アプリを更新する')).not_to_be_checked()
+        await dialog.get_by_role('button', name='インストール', exact=True).click()
+        await expect(dialog.get_by_role('status')).to_have_text('インストールしました', timeout=25000)
+        await dialog.get_by_role('button', name='閉じる').click()
+        await page.goto(self.base + f'/endpoints/{endpoint_id}/console/')
+        await page.get_by_role('button', name='APKをインストール').click()
+        await expect(dialog).to_be_visible()
+        await dialog.get_by_role('button', name='閉じる').click()
+
+        target = {'endpoint_id': endpoint_id}
+        prepared = await self.tool('android_apk_begin', **target, filename='fixture.apk', size=len(apk))
+        transfer_id = prepared['transfer_id']
+        for offset in range(0, len(apk), prepared['max_chunk']):
+            block = apk[offset:offset + prepared['max_chunk']]
+            await self.tool('file_write_chunk', **target, transfer_id=transfer_id, offset=offset,
+                            data_base64=base64.b64encode(block).decode())
+        result = await self.mcp.call_tool('android_install_apk', dict(target, transfer_id=transfer_id))
+        self.assertTrue(result.isError, result.content)
+        self.assertIn('ALREADY_EXISTS', result.content[0].text)
+        result = await self.tool('android_install_apk', **target, transfer_id=transfer_id, replace=True)
+        self.assertTrue(result['installed'])
+        await self.tool('file_discard', **target, transfer_id=transfer_id)
+        self.assertTrue((await android('shell', 'pm', 'path', package)).startswith(b'package:'))
 
     async def test_shared_console_actions_and_context_for_all_devices(self):
         (self.manager.media / 'fixture.iso').touch()

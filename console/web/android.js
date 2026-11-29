@@ -1,3 +1,4 @@
+import {openApkInstaller} from './apk_install.js';
 import {base, socket} from './endpoint.js';
 import {frameSurface} from './frame_surface.js';
 import {installMedia} from './device_media.js';
@@ -96,4 +97,9 @@ canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = even
   const touch = event.type === 'pointerup' && coordinate(event, false);
   if (touch || lastTouch) send(touch || {...lastTouch, pressed: false});
   lastTouch = undefined;
+};
+
+document.querySelector('#apk-install').onclick = () => {
+  const endpointId = base.split('/').at(-1);
+  openApkInstaller(endpointId, document.querySelector('[data-session-name]').textContent);
 };

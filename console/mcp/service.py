@@ -23,6 +23,7 @@ from setup_media import build_setup_iso
 from vm_manager import VMManager
 import endpoint_access
 import android_access
+import android_apk
 import endpoint_media
 from endpoint_walkthrough import endpoint_scope
 import browser_extensions as browser_extensions_api
@@ -620,9 +621,13 @@ async def file_begin_download(filename: str, size: Annotated[int, Field(ge=0)],
 
 @export_tool
 async def file_write_chunk(transfer_id: str, offset: Annotated[int, Field(ge=0)],
-                           data_base64: str, vm_id: str | None = None) -> dict:
-    """Append up to max_chunk raw bytes encoded as base64. Identical retries are accepted."""
-    _, scope, _ = transfer_scope(vm_id, transfer_id)
+                           data_base64: str, vm_id: str | None = None,
+                           endpoint_id: str | None = None) -> dict:
+    """Append up to max_chunk raw bytes encoded as base64. For an APK transfer, pass endpoint_id."""
+    if endpoint_id is not None:
+        scope = {'store': android_apk.transfer_store(manager, endpoint_id, vm_id)}
+    else:
+        _, scope, _ = transfer_scope(vm_id, transfer_id)
     return await asyncio.to_thread(transfers.write_chunk, transfer_id, offset, data_base64, **scope)
 
 
@@ -648,8 +653,11 @@ async def file_request_upload(vm_id: str | None = None) -> dict:
 
 
 @export_tool
-async def file_status(transfer_id: str, vm_id: str | None = None) -> dict:
-    """Get progress and completion for the selected VM's transfer."""
+async def file_status(transfer_id: str, vm_id: str | None = None, endpoint_id: str | None = None) -> dict:
+    """Get progress for a VM transfer or an APK transfer on the specified Android endpoint."""
+    if endpoint_id is not None:
+        store = android_apk.transfer_store(manager, endpoint_id, vm_id)
+        return await asyncio.to_thread(android_apk.transfer_status, transfer_id, store)
     _, scope, host = transfer_scope(vm_id, transfer_id)
     return await asyncio.to_thread(transfers.describe, transfer_id, host=host, **scope)
 
@@ -664,11 +672,14 @@ async def file_read_chunk(transfer_id: str, offset: Annotated[int, Field(ge=0)],
 
 
 @export_tool
-async def file_discard(transfer_id: str, vm_id: str | None = None) -> dict:
-    """Revoke this URL and remove its staged bytes from the console host."""
-    _, scope, _ = transfer_scope(vm_id, transfer_id)
+async def file_discard(transfer_id: str, vm_id: str | None = None, endpoint_id: str | None = None) -> dict:
+    """Remove staged VM transfer or Android APK bytes from the console host."""
+    if endpoint_id is not None:
+        scope = {'store': android_apk.transfer_store(manager, endpoint_id, vm_id)}
+    else:
+        _, scope, _ = transfer_scope(vm_id, transfer_id)
     await asyncio.to_thread(transfers.discard, transfer_id, **scope)
-    return {'removed':True}
+    return {'removed': True}
 
 
 manager = VMManager()
@@ -827,6 +838,25 @@ async def container_logs(endpoint_id: str, lines: int = 80) -> str:
 async def container_delete(endpoint_id: str) -> dict:
     """Permanently delete a stopped container and its data."""
     return await asyncio.to_thread(manager.delete_endpoint, endpoint_id)
+
+
+@export_tool
+async def android_apk_begin(endpoint_id: str, filename: str,
+                            size: Annotated[int, Field(gt=0, le=android_apk.MAX_BYTES)]) -> dict:
+    """Stage one APK for Android. Send its bytes with file_write_chunk and the same endpoint_id."""
+    android_apk.validate(filename, size)
+    store = android_apk.transfer_store(manager, endpoint_id)
+    ident = await asyncio.to_thread(transfers.create, 'to_vm', filename, size, store=store)
+    return android_apk.transfer_status(ident, store)
+
+
+@export_tool
+async def android_install_apk(endpoint_id: str, transfer_id: str, replace: bool = False) -> dict:
+    """Install the completed APK transfer. Set replace=true to update an existing app. Discard the transfer afterwards."""
+    store = android_apk.transfer_store(manager, endpoint_id)
+    await asyncio.to_thread(transfers.publish, transfer_id, store=store)
+    with transfers.locked(transfer_id, store=store) as (slot, info), (slot / 'payload').open('rb') as apk:
+        return await android_apk.install(manager, endpoint_id, info['name'], apk, info['size'], replace)
 
 
 @export_tool

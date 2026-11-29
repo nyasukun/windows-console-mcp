@@ -1,0 +1,16 @@
+.apk-dialog {
+  width: min(29rem, calc(100% - 2rem));
+  color: inherit;
+  background: #181f2d;
+  border: 1px solid #53627b;
+  border-radius: 10px;
+  padding: 1rem;
+}
+.apk-dialog::backdrop { background: #0009 }
+.apk-dialog h2 { margin: 0; font-size: 1.2rem }
+.apk-file { display: grid; gap: .4rem; margin: 1rem 0 }
+.apk-file input { max-width: 100% }
+.apk-replace { display: flex; align-items: center; gap: .45rem }
+.apk-dialog progress { width: 100%; margin-top: .75rem }
+.apk-status { overflow-wrap: anywhere }
+.apk-dialog footer { display: flex; justify-content: flex-end; gap: .5rem }

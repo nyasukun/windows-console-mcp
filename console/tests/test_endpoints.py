@@ -18,6 +18,19 @@ import server
 
 
 class AndroidDisplay(unittest.IsolatedAsyncioTestCase):
+    async def test_apk_endpoint_rejects_invalid_filename(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manager = VMManager(state=root / 'state', media=root)
+        endpoint = manager.create_endpoint('Android fixture', 'android')
+        app = server.create_app(manager)
+        app.cleanup_ctx.remove(server.admin_site)
+        async with TestClient(TestServer(app)) as client:
+            origin = str(client.make_url('/')).rstrip('/')
+            async with client.post(f'/api/endpoints/{endpoint["id"]}/android/apk',
+                                   params={'filename': '../test.apk'}, data=b'test',
+                                   headers={'Origin': origin, 'Content-Type': 'application/octet-stream'}) as response:
+                self.assertEqual(response.status, 400)
+
     async def test_waits_for_native_geometry_after_empty_startup_screenshot(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         manager = VMManager(state=root / 'state', media=root)
