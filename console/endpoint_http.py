@@ -17,6 +17,10 @@ import endpoint_media as media
 import browser_extensions as extensions
 from control_config import ROOT
 from stream_utils import until_closed
+from endpoint_walkthrough import CHROME_TAB_SCOPE, ENDPOINT_SCOPE, EndpointWalkthroughs
+
+
+ENDPOINT_ADMIN = web.AppKey('endpoint_admin')
 
 
 def viewport_options(event):
@@ -29,6 +33,7 @@ def viewport_options(event):
 
 def install(app, manager):
     android_viewers = {}
+    walkthroughs = EndpointWalkthroughs(manager)
 
     async def console(request):
         try:
@@ -89,22 +94,26 @@ def install(app, manager):
         return web.json_response({key: item[key] for key in ('id', 'name', 'kind') if key in item},
                                  headers={'Cache-Control': 'no-store'})
 
-    async def android_display(request):
+    async def android_display(request, *, readonly=False):
         endpoint_id = request.match_info['endpoint_id']
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=4096, compress=False)
         touching = None
-        viewers = android_viewers.setdefault(endpoint_id, set())
-        touch_id = next((ident for ident in range(9) if ident not in viewers), None)
-        if touch_id is None:
-            raise web.HTTPServiceUnavailable(text='Androidコンソールの接続数が上限に達しました')
-        viewers.add(touch_id)
+        touch_id = None
+        if not readonly:
+            viewers = android_viewers.setdefault(endpoint_id, set())
+            touch_id = next((ident for ident in range(9) if ident not in viewers), None)
+            if touch_id is None:
+                raise web.HTTPServiceUnavailable(text='Androidコンソールの接続数が上限に達しました')
+            viewers.add(touch_id)
+        geometry = track = None
         try:
             async with android_access.connect(manager, endpoint_id) as device:
+                track = walkthroughs.scope(endpoint_id)
                 await ws.prepare(request)
 
                 async def send():
                     last = 0
-                    geometry = None
+                    nonlocal geometry
                     async for frame in device.frames():
                         now = asyncio.get_running_loop().time()
                         if not frame.image or now - last < 1 / 30:
@@ -116,6 +125,7 @@ def install(app, manager):
                             if not width or not height:
                                 continue
                             geometry = (width, height, current)
+                            track.observe(ws, geometry)
                             await ws.send_json(dict(width=width, height=height, rotation=current))
                         await ws.send_bytes(frame.image)
                         last = now
@@ -123,13 +133,15 @@ def install(app, manager):
                 async def receive():
                     nonlocal touching
                     async for message in ws:
-                        if message.type != aiohttp.WSMsgType.TEXT:
+                        if readonly or message.type != aiohttp.WSMsgType.TEXT:
                             continue
                         try:
                             event = message.json()
                             await device.event(event, touch_id)
                             if 'pressed' in event:
                                 touching = dict(event, pressed=False) if event['pressed'] else None
+                                if geometry:
+                                    track.move(event['x'], event['y'], geometry)
                         except ValueError as exc:
                             await ws.send_json({'error': str(exc)})
 
@@ -144,9 +156,12 @@ def install(app, manager):
                 raise web.HTTPServiceUnavailable(text='Androidに接続できません') from exc
             await ws.close(code=1011)
         finally:
-            viewers.remove(touch_id)
-            if not viewers:
-                android_viewers.pop(endpoint_id, None)
+            if track is not None:
+                track.forget(ws)
+            if touch_id is not None:
+                viewers.remove(touch_id)
+                if not viewers:
+                    android_viewers.pop(endpoint_id, None)
         return ws
 
     async def media_socket(request):
@@ -187,7 +202,7 @@ def install(app, manager):
         tab_id = request.match_info.get('tab_id')
         try:
             if request.method == 'GET':
-                result = await access.tabs(manager, endpoint_id)
+                result = await walkthroughs.tabs(endpoint_id)
             elif request.method == 'DELETE':
                 result = await access.close_tab(manager, endpoint_id, tab_id)
             else:
@@ -220,14 +235,23 @@ def install(app, manager):
             return web.json_response({'error': str(exc) or 'Chromeに接続できません'}, status=503)
         return web.json_response(data, headers={'Cache-Control': 'no-store'})
 
-    async def display(request):
+    async def display(request, *, readonly=False):
         endpoint_id, tab_id = request.match_info['endpoint_id'], request.match_info['tab_id']
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16384, compress=False)
+        track = None
         try:
-            async with access.devtools(manager, endpoint_id, tab_id, activate=True) as browser:
-                if 'width' in request.query or 'height' in request.query:
-                    dimensions = {key: int(request.query.get(key, '0')) for key in ('width', 'height')}
-                    await browser.call('Emulation.setDeviceMetricsOverride', viewport_options(dimensions))
+            async with access.devtools(manager, endpoint_id, tab_id, activate=not readonly) as browser:
+                geometry = None
+                if not readonly:
+                    if 'width' in request.query or 'height' in request.query:
+                        params = viewport_options({key: int(request.query.get(key, '0')) for key in ('width', 'height')})
+                        await browser.call('Emulation.setDeviceMetricsOverride', params)
+                        geometry = (params['width'], params['height'], 0)
+                    else:
+                        viewport = (await browser.call('Page.getLayoutMetrics', {}))['cssLayoutViewport']
+                        geometry = (viewport['clientWidth'], viewport['clientHeight'], 0)
+                    track = walkthroughs.scope(endpoint_id, tab_id)
+                    track.observe(ws, geometry)
                 options = {'format': 'jpeg', 'quality': 78}
                 first = await browser.call('Page.captureScreenshot', options)
                 start = await browser.send('Page.startScreencast', options)
@@ -249,8 +273,9 @@ def install(app, manager):
                         await browser.send('Page.screencastFrameAck', {'sessionId': frame['sessionId']})
 
                 async def receive():
+                    nonlocal geometry
                     async for message in ws:
-                        if message.type != aiohttp.WSMsgType.TEXT:
+                        if readonly or message.type != aiohttp.WSMsgType.TEXT:
                             continue
                         try:
                             event = message.json()
@@ -281,6 +306,11 @@ def install(app, manager):
                             else:
                                 command, params = access.browser_event(event)
                             await browser.send(command, params)
+                            if command == 'Emulation.setDeviceMetricsOverride':
+                                geometry = (params['width'], params['height'], 0)
+                                track.observe(ws, geometry)
+                            elif command == 'Input.dispatchMouseEvent':
+                                track.move(params['x'], params['y'], geometry)
                         except ValueError as exc:
                             await ws.send_json({'error': str(exc)})
 
@@ -294,6 +324,9 @@ def install(app, manager):
             if not ws.prepared:
                 raise web.HTTPServiceUnavailable(text=str(exc) or 'Chromeに接続できません') from exc
             await ws.close(code=1011)
+        finally:
+            if track is not None:
+                track.forget(ws)
         return ws
 
     async def import_session(request):
@@ -364,6 +397,24 @@ def install(app, manager):
             await ws.close(code=1011)
         return ws
 
+    async def android_frames(request):
+        return await android_display(request, readonly=True)
+
+    async def browser_frames(request):
+        return await display(request, readonly=True)
+
+    async def clear_walkthroughs(app):
+        walkthroughs.clear()
+
+    def attach_admin(private):
+        for scope, frames in ((ENDPOINT_SCOPE, android_frames), (CHROME_TAB_SCOPE, browser_frames)):
+            private.router.add_get(scope + '/walkthrough', walkthroughs.events)
+            private.router.add_get(scope + '/frames', frames)
+            private.router.add_post(scope + '/walkthrough/move', walkthroughs.move)
+            private.router.add_post(scope + '/walkthrough/{action:show|clear}', walkthroughs.control)
+
+    app[ENDPOINT_ADMIN] = attach_admin
+    app.on_cleanup.append(clear_walkthroughs)
     app.router.add_get('/endpoints/{endpoint_id}/console/', console)
     base = '/api/endpoints/{endpoint_id}'
     resource = r'/api/{resource:vms|endpoints}/{ident:[0-9a-f]{12}}'
@@ -377,6 +428,8 @@ def install(app, manager):
     app.router.add_post(base + '/browser/tabs/{tab_id}/history', history)
     app.router.add_get(base + '/browser/display/{tab_id}', display)
     app.router.add_get(base + '/android/display', android_display)
+    for scope in (ENDPOINT_SCOPE, CHROME_TAB_SCOPE):
+        app.router.add_get('/api' + scope + '/walkthrough', walkthroughs.events)
     app.router.add_get(base + '/media', media_info)
     app.router.add_get(base + '/media/{channel}', media_socket)
     app.router.add_post(base + '/browser/tabs/{tab_id}/session', import_session)

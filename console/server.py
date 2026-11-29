@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 
 from live_screen import frames, jpeg
-from endpoint_http import install as install_endpoints
+from endpoint_http import ENDPOINT_ADMIN, install as install_endpoints
 from management_http import install as install_management
 from vm_manager import VMManager
 from qmp import Monitor, SocketReplaced, socket_identity
@@ -321,6 +321,8 @@ def private_app(app):
 
     @web.middleware
     async def choose_session(request, handler):
+        if 'endpoint_id' in request.match_info:
+            return await handler(request)
         vm_id = request.match_info.get('vm_id')
         request[CONSOLE_SESSION] = sessions.get(vm_id) if vm_id else sessions.legacy()
         return await handler(request)
@@ -373,6 +375,7 @@ def private_app(app):
         private.router.add_get(scope + '/input', input_session)
         private.router.add_get(scope + '/stream-input', batch_input)
         private.router.add_get(scope + '/walkthrough', walkthrough)
+    app[ENDPOINT_ADMIN](private)
     return private
 
 

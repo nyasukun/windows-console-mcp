@@ -4,7 +4,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -18,6 +18,44 @@ async def event(response):
     raw = await asyncio.wait_for(response.content.readuntil(b'\n\n'), 2)
     name, payload = raw.decode().strip().split('\n')
     return name.removeprefix('event: '), json.loads(payload.removeprefix('data: '))
+
+
+class EndpointWalkthroughTests(unittest.IsolatedAsyncioTestCase):
+    async def test_viewport_follows_connected_displays(self):
+        from endpoint_walkthrough import EndpointWalkthroughs
+
+        scopes = EndpointWalkthroughs(None)
+        demo = scopes.scope('android')
+        front, rear = object(), object()
+        demo.observe(front, (101, 201, 0))
+        demo.observe(rear, (101, 201, 1))
+        demo.move(100, 0, demo.geometry)
+        self.assertEqual(demo.overlay.last_pointer, (0, 0))
+        demo.forget(rear)
+        demo.move(100, 0, demo.geometry)
+        self.assertEqual(demo.overlay.last_pointer, (32767, 0))
+        demo.forget(front)
+        self.assertIsNone(demo.geometry)
+
+    async def test_closed_tab_releases_its_demo_only(self):
+        from endpoint_walkthrough import EndpointWalkthroughs
+
+        scopes = EndpointWalkthroughs(None)
+        self.addCleanup(scopes.clear)
+        open_tab = scopes.scope('browser', 'first')
+        closed_tab = scopes.scope('browser', 'second')
+        for tab in (open_tab, closed_tab):
+            tab.overlay.show(dict(x=0, y=0, text='説明', duration_seconds=5))
+        async def list_tabs(*args):
+            scopes.scope('browser', 'just-opened')
+            return [{'id': 'first'}]
+
+        with patch('endpoint_walkthrough.endpoint_access.tabs', side_effect=list_tabs):
+            await scopes.tabs('browser')
+        self.assertIn('just-opened', scopes.endpoints['browser'])
+        self.assertIsNone(closed_tab.overlay.step)
+        self.assertIs(scopes.scope('browser', 'first'), open_tab)
+        self.assertIsNotNone(open_tab.overlay.step)
 
 
 class WalkthroughTests(unittest.IsolatedAsyncioTestCase):

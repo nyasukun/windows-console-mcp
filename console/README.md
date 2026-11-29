@@ -127,6 +127,8 @@ console/mcp/start.sh --sse --bind 192.168.1.10/24 \
 - 表示時間は秒単位で、小数も指定できます。既定は5秒です。説明枠の下の細いバーが時間とともに短くなり、時間が来ると枠とカーソルが消えます。途中でブラウザを開き直すと残り時間から表示します。
 - 次の `console_demo_show` で表示を差し替えられます。`text` を空文字列にするとカーソルだけを表示します。`console_demo_clear` は表示を即座に終了します。録画にはブラウザの画面か、MCP の `demo` 映像を使えます。
 
+Androidの場合は `vm_inventory` で得た `endpoint_id` を指定します。Chromeの場合は `endpoint_id` と `browser_tabs` で得た `tab_id` を指定します。`console_demo_show` と `console_demo_clear` に同じIDを渡します。Chromeの吹き出しは指定したタブに表示されます。吹き出しの座標は全端末で `0..32767` です。`android_input` と `android_swipe` はAndroidのスクリーンショット座標、`browser_input` はChromeのビューポート座標を使います。
+
 ## MCP でファイルを転送する
 
 **クライアント → Windows** は、`file_begin_download(filename, size)` で転送 ID を取得し、`file_write_chunk(transfer_id, offset, data_base64)` でファイルを順番に送ります。`file_publish(transfer_id)` が返す `url` を Windows のブラウザで開くと、元のファイル名でダウンロードできます。公開後は HTTP Range でのダウンロード再開にも対応します。
@@ -151,6 +153,8 @@ uv run --project console/mcp python console/mcp/files.py --ssh vm-host discard T
 ## MCP の画面ストリームと連続操作
 
 stdio または SSE の同じ MCP 接続で `console_stream_open(max_fps=12, max_width=1280)` を呼ぶと、`stream_id`、画面リソースの `frame_uri`、元と配信時の解像度、最初のフレーム番号を取得できます。映像にはホスト内の QEMU ディスプレイの共有・読み取り専用 RFB 接続を使い、矩形の差分をメモリ上で合成して JPEG にします。入力は従来のコンソールと同じ QMP 経路を使います。SSH 転送ポートの追加は不要です。
+
+AndroidとChromeは `console_stream_open` に吹き出しと同じ `endpoint_id` と、Chromeの場合は `tab_id` を渡します。`views="demo"` または `views="both"` で合成映像を配信します。ストリームを取得しながら、Androidには `android_input` と `android_swipe`、Chromeには `browser_input` を使って入力できます。
 
 - `console_stream_open(views="both")` で、素の `bare` と吹き出し・強調カーソル・残り時間バーを合成した `demo` を同時に取得できます。`views="demo"` はデモ映像のみ、既定の `views="bare"` は素の映像のみです。デモの文字描画にはホストの `fonts-noto-cjk` を使います。別の日本語TrueType/OpenTypeフォントは `WINDOWS_CONSOLE_DEMO_FONT` で指定できます。
 - 戻り値の `views.bare.frame_uri` と `views.demo.frame_uri` は別々に購読できます。ツールで取得する場合は `console_stream_next(stream_id, view="demo", after=0)` のように指定し、次回の `after` には同じ映像の `frame_sequence` を使います。入力と終了は共通の `stream_id` を使います。録画時は、ストリームを開いてからの経過時間を示す `timestamp_ms` で両映像を揃えられます。

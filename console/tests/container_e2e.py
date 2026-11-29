@@ -23,12 +23,14 @@ from xml.etree import ElementTree
 import pycdlib
 import uvicorn
 import websockets
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from PIL import Image
 from playwright.async_api import Error as PlaywrightError, async_playwright, expect
+from pydantic import AnyUrl
 
 CONSOLE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CONSOLE))
@@ -55,6 +57,9 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
         app.cleanup_ctx.remove(server.admin_site)
         site = await self.enterAsyncContext(TestServer(app))
         self.base = str(site.make_url('/')).rstrip('/')
+        self.app = app
+        self.service_state = root / 'service'
+        self.service_state.mkdir()
         chrome = await self.enterAsyncContext(async_playwright())
         browser = await chrome.chromium.launch(executable_path=os.getenv('WINDOWS_E2E_CHROME')
                                                 or shutil.which('google-chrome'))
@@ -64,7 +69,8 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
         self.page.on('dialog', lambda dialog: dialog.accept())
         params = StdioServerParameters(command=sys.executable, args=[str(CONSOLE / 'mcp/service.py')],
                                        env=dict(os.environ, WINDOWS_MANAGER_STATE=str(self.manager.state),
-                                                WINDOWS_MANAGER_ISO_DIR=str(media)))
+                                                WINDOWS_MANAGER_ISO_DIR=str(media),
+                                                WINDOWS_CONSOLE_SERVICE_STATE=str(self.service_state)))
         # Keep MCP's anyio contexts in one task across setup, calls and cleanup.
         ready = asyncio.get_running_loop().create_future()
         finish = asyncio.Event()
@@ -124,6 +130,65 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
 
     def card(self, name):
         return self.page.locator('#endpoints .card').filter(has_text=name)
+
+    async def verify_endpoint_walkthrough(self, kind):
+        runner = web.AppRunner(server.private_app(self.app), shutdown_timeout=1)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await web.UnixSite(runner, str(self.service_state / 'console-admin.sock')).start()
+        item = await self.tool('container_create', name='Walkthrough fixture', kind=kind)
+        endpoint_id = item['id']
+        await self.tool('container_start', endpoint_id=endpoint_id)
+        target = {'endpoint_id': endpoint_id}
+        if kind == 'browser':
+            first = (await self.tool('browser_tabs', endpoint_id=endpoint_id))[0]
+            target['tab_id'] = first['id']
+            second = await self.tool('browser_new_tab', endpoint_id=endpoint_id)
+            for name, tab in (('First demo tab', first), ('Second demo tab', second)):
+                await self.tool('browser_devtools', endpoint_id=endpoint_id, tab_id=tab['id'],
+                                method='Runtime.evaluate', params={'expression': f'document.title = {json.dumps(name)}'})
+        page = self.page
+        await page.goto(self.base + f'/endpoints/{endpoint_id}/console/')
+        if kind == 'browser':
+            await page.get_by_role('tab', name='First demo tab').click()
+        await expect(page.locator('#page-frame, #android-frame')).to_be_visible(timeout=45000)
+        title = 'デモの説明'
+        await self.tool('console_demo_show', **target, x=2000, y=2000, text=title,
+                        pointer_x=10000, pointer_y=12000, duration_seconds=20)
+        caption = page.get_by_text(title, exact=True)
+        await expect(caption).to_be_visible()
+        cursor = page.locator('#demo-pointer')
+        initial = await cursor.evaluate('(element) => element.style.left')
+        if kind == 'browser':
+            await self.tool('browser_input', **target, event={'type': 'mouseMoved', 'x': 20, 'y': 25})
+        else:
+            await self.tool('android_input', **target, event={'x': 20, 'y': 25})
+        await page.wait_for_function('(initial) => document.querySelector("#demo-pointer").style.left !== initial', arg=initial)
+
+        opened = await self.tool('console_stream_open', **target, views='both', max_width=480)
+        async def read_frame(name):
+            answer = await self.mcp.read_resource(AnyUrl(opened['views'][name]['frame_uri']))
+            return base64.b64decode(answer.contents[0].blob)
+        try:
+            bare, demo = await read_frame('bare'), await read_frame('demo')
+            self.assertTrue(bare.startswith(b'\xff\xd8') and demo.startswith(b'\xff\xd8'))
+            self.assertNotEqual(bare, demo)
+            if kind == 'browser':
+                await page.get_by_role('tab', name='Second demo tab').click()
+                await expect(caption).to_be_hidden()
+                await page.get_by_role('tab', name='First demo tab').click()
+                await expect(caption).to_be_visible()
+            await self.tool('console_demo_clear', **target)
+            await expect(caption).to_be_hidden()
+        finally:
+            await self.tool('console_stream_close', stream_id=opened['stream_id'])
+
+    async def test_chrome_walkthrough_and_demo_stream(self):
+        await self.verify_endpoint_walkthrough('browser')
+
+    @unittest.skipUnless(os.getenv('WINDOWS_ANDROID_E2E') == '1', 'requires the NVIDIA Android image')
+    async def test_android_walkthrough_and_demo_stream(self):
+        await self.verify_endpoint_walkthrough('android')
 
     async def test_shared_console_actions_and_context_for_all_devices(self):
         (self.manager.media / 'fixture.iso').touch()

@@ -3,6 +3,7 @@ import {installMedia} from './device_media.js';
 import {frameSurface} from './frame_surface.js';
 import {startupLogs} from './startup_logs.js';
 import {bindTextInput} from './text_input.js';
+import {followWalkthrough} from './walkthrough.js';
 
 const tabs = document.querySelector('#tabs');
 const status = document.querySelector('#status');
@@ -10,6 +11,7 @@ const address = document.querySelector('#address');
 const navigationButtons = document.querySelectorAll('[data-navigation]');
 const view = document.querySelector('#browser-view');
 const frame = document.querySelector('#page-frame');
+const followDemo = followWalkthrough(view, frame);
 const startup = startupLogs(document.querySelector('#startup-log'), base + '/logs');
 const surface = frameSurface(frame, startup.hide);
 const input = document.querySelector('#page-input');
@@ -66,6 +68,7 @@ function selectTab(id) {
   stopMediaInputs();
   textInput.cancel();
   active = id;
+  followDemo(id ? base + '/browser/tabs/' + id + '/walkthrough' : null);
   historyControls = {};
   paintNavigation();
   void refreshNavigation();

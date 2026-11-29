@@ -7,7 +7,7 @@ import socket
 import sys
 import time
 import uuid
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -24,6 +24,7 @@ from vm_manager import VMManager
 import endpoint_access
 import android_access
 import endpoint_media
+from endpoint_walkthrough import endpoint_scope
 import browser_extensions as browser_extensions_api
 from sse_connection import wss_base
 
@@ -102,6 +103,33 @@ async def control(op, *, vm_id=None, **body):
             if op == 'screen':
                 return await response.read()
             return await response.json()
+
+
+def endpoint_walkthrough_path(vm_id, endpoint_id, tab_id):
+    if endpoint_id is None:
+        if tab_id is not None:
+            raise ValueError('Chromeのタブにはendpoint_idも指定してください')
+        return None
+    if vm_id is not None:
+        raise ValueError('vm_idとendpoint_idはどちらか一方を指定してください')
+    manager.endpoint(endpoint_id, 'browser' if tab_id is not None else 'android')
+    if tab_id is not None:
+        endpoint_access.tab_path(tab_id)
+    return endpoint_scope(endpoint_id, tab_id)
+
+async def endpoint_walkthrough(path, action, **body):
+    async with connection() as session:
+        async with session.post('http://localhost' + path + '/walkthrough/' + action, json=body) as response:
+            if not response.ok:
+                raise RuntimeError(await response.text())
+            return await response.json()
+
+
+async def report_demo_move(endpoint_id, tab_id, x, y):
+    # Input is also available over stdio with the web console stopped.
+    with suppress(aiohttp.ClientError, OSError, RuntimeError, TimeoutError):
+        async with asyncio.timeout(1):
+            await endpoint_walkthrough(endpoint_scope(endpoint_id, tab_id), 'move', x=x, y=y)
 
 
 @asynccontextmanager
@@ -375,22 +403,29 @@ async def console_screen(vm_id: str | None = None) -> Image:
 @export_tool
 async def console_demo_show(x: Coord, y: Coord, text: str,
                             duration_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 5,
-                            pointer_x: Coord | None = None, pointer_y: Coord | None = None, vm_id: str | None = None) -> dict:
+                            pointer_x: Coord | None = None, pointer_y: Coord | None = None, vm_id: str | None = None,
+                            endpoint_id: str | None = None, tab_id: str | None = None) -> dict:
     """Show a timed walkthrough in the browser console. x/y anchor the caption's top-left.
     All coordinates use 0..32767. The highlighted pointer follows console mouse input.
     Set both pointer coordinates to point elsewhere without moving the guest mouse.
     Otherwise use the last console pointer or the caption anchor. Empty text shows only the pointer.
     Replaces the previous step. The countdown starts when the server accepts the step.
+    Select an Android endpoint_id or a Chrome endpoint_id and tab_id. Windows uses vm_id.
     """
     if (pointer_x is None) != (pointer_y is None):
         raise ValueError('Supply both pointer coordinates together')
-    return await control('demo-show', vm_id=vm_id, x=x, y=y, text=text, duration_seconds=duration_seconds,
-                         pointer_x=pointer_x, pointer_y=pointer_y)
+    step = dict(x=x, y=y, text=text, duration_seconds=duration_seconds, pointer_x=pointer_x, pointer_y=pointer_y)
+    if path := endpoint_walkthrough_path(vm_id, endpoint_id, tab_id):
+        return await endpoint_walkthrough(path, 'show', **step)
+    return await control('demo-show', vm_id=vm_id, **step)
 
 
 @export_tool
-async def console_demo_clear(vm_id: str | None = None) -> dict:
-    """Immediately dismiss the current walkthrough caption and pointer in the browser console."""
+async def console_demo_clear(vm_id: str | None = None, endpoint_id: str | None = None,
+                             tab_id: str | None = None) -> dict:
+    """Dismiss the caption and pointer on a Windows VM, Android endpoint or Chrome tab."""
+    if path := endpoint_walkthrough_path(vm_id, endpoint_id, tab_id):
+        return await endpoint_walkthrough(path, 'clear')
     return await control('demo-clear', vm_id=vm_id)
 
 
@@ -813,6 +848,8 @@ async def android_input(endpoint_id: str, event: dict) -> dict:
             await device.event(event)
         else:
             raise ValueError('キー、タップ座標、テキストのいずれかを指定してください')
+    if set(event) == {'x', 'y'}:
+        await report_demo_move(endpoint_id, None, event['x'], event['y'])
     return {'sent': True}
 
 
@@ -834,6 +871,7 @@ async def android_swipe(endpoint_id: str, start_x: int, start_y: int,
                 await device.event(point, touch_id=9)
         finally:
             await device.event(dict(point, pressed=False), touch_id=9)
+    await report_demo_move(endpoint_id, None, end_x, end_y)
     return {'sent': True}
 
 
@@ -883,7 +921,10 @@ async def browser_screen(endpoint_id: str, tab_id: str) -> Image:
 @export_tool
 async def browser_input(endpoint_id: str, tab_id: str, event: dict) -> dict:
     """Send text ({type: text, text}), mouse or keyboard input to a Chrome tab."""
-    return await endpoint_access.send_input(manager, endpoint_id, tab_id, event)
+    result = await endpoint_access.send_input(manager, endpoint_id, tab_id, event)
+    if event['type'] in ('mouseMoved', 'mousePressed', 'mouseReleased', 'mouseWheel'):
+        await report_demo_move(endpoint_id, tab_id, event['x'], event['y'])
+    return result
 
 
 @export_tool
@@ -966,10 +1007,12 @@ async def linux_exec(endpoint_id: str, command: str, timeout: int = 30) -> dict:
     return await endpoint_access.linux_exec(manager, endpoint_id, command, timeout)
 
 
-def stream_target(vm_id):
+def stream_target(vm_id, endpoint_id=None, tab_id=None):
+    if path := endpoint_walkthrough_path(vm_id, endpoint_id, tab_id):
+        return path, None, True
     ident = target_id(vm_id)
     regular = managed_target(ident)
-    return target_path(ident), manager.vm_dir(regular) if regular else None
+    return target_path(ident), manager.vm_dir(regular) if regular else None, False
 
 
 def create_session():

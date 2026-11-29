@@ -1,8 +1,10 @@
 """One duplex screen/input stream per MCP session, with latest-frame backpressure."""
 import asyncio
 import hashlib
+import io
 import json
 import uuid
+from contextlib import aclosing
 from typing import Annotated, Literal
 
 import aiohttp
@@ -10,6 +12,7 @@ from anyio import CancelScope
 from mcp import types
 from mcp.server.fastmcp import Image
 from mcp.server.stdio import stdio_server
+from PIL import Image as PillowImage
 from pydantic import AnyUrl, Field
 from typing_extensions import TypedDict
 
@@ -62,8 +65,13 @@ class FrameView:
 View = Literal['bare', 'demo']
 
 
+def decode_frame(data):
+    with PillowImage.open(io.BytesIO(data), formats=['PNG', 'JPEG']) as frame:
+        return frame.convert('RGB')
+
+
 class LiveStream:
-    def __init__(self, connect, views, path="", state=None):
+    def __init__(self, connect, views, path="", state=None, endpoint=False):
         self.id = uuid.uuid4().hex
         uri = f'windows-console://live/{self.id}/frame'
         names = ('bare', 'demo') if views == 'both' else (views,)
@@ -71,6 +79,7 @@ class LiveStream:
         self.primary = names[0]
         self.connect = connect
         self.path = path
+        self.endpoint = endpoint
         self.state = state
         self.changed = asyncio.Condition()
         self.repaint = asyncio.Event()
@@ -108,15 +117,54 @@ class LiveStream:
             self.changed.notify_all()
         await view.notify()
 
+    async def endpoint_frames(self, fps):
+        pending = None
+        changed = asyncio.Event()
+        async with self.connect() as client:
+            async with client.ws_connect('http://localhost' + self.path + '/frames', max_msg_size=8 * 1024**2) as reader:
+                async def receive():
+                    nonlocal pending
+                    try:
+                        async for message in reader:
+                            if message.type == aiohttp.WSMsgType.BINARY:
+                                pending = message.data
+                                changed.set()
+                    finally:
+                        changed.set()
+
+                task = asyncio.create_task(receive())
+                loop = asyncio.get_running_loop()
+                try:
+                    while True:
+                        await changed.wait()
+                        changed.clear()
+                        if pending is None:
+                            await task
+                            return
+                        frame, pending = pending, None
+                        began = loop.time()
+                        yield await asyncio.to_thread(decode_frame, frame)
+                        if task.done() and pending is None:
+                            await task
+                            return
+                        await asyncio.sleep(max(0, 1 / fps - (loop.time() - began)))
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
     async def capture(self, fps, width):
-        updates = frames(fps, self.state) if self.state is not None else frames(fps)
-        async for canvas in updates:
-            if 'demo' in self.views:
-                # RFB updates its image in place after this iteration returns.
-                self.canvas = canvas.copy()
-                self.repaint.set()
-            if 'bare' in self.views:
-                await self.publish(self.views['bare'], await asyncio.to_thread(jpeg, canvas, width), canvas.size)
+        if self.endpoint:
+            updates = self.endpoint_frames(fps)
+        else:
+            updates = frames(fps, self.state) if self.state is not None else frames(fps)
+        async with aclosing(updates):
+            async for canvas in updates:
+                if 'demo' in self.views:
+                    # RFB updates its image in place after this iteration returns.
+                    self.canvas = canvas if self.endpoint else canvas.copy()
+                    self.repaint.set()
+                if 'bare' in self.views:
+                    await self.publish(self.views['bare'], await asyncio.to_thread(jpeg, canvas, width), canvas.size)
         raise RuntimeError('Display stream disconnected')
 
     async def watch_demo(self):
@@ -198,6 +246,8 @@ class LiveStream:
                 raise RuntimeError(self.problem or 'Stream closed')
 
     async def input(self, seq, events):
+        if self.endpoint:
+            raise ValueError('Use android_input, android_swipe or browser_input for this stream')
         async with self.input_lock:
             if self.closed or self.problem:
                 raise RuntimeError(self.problem or 'Stream closed')
@@ -249,24 +299,28 @@ def install(mcp, connection, target=None):
     @mcp.tool()
     async def console_stream_open(max_fps: Annotated[int, Field(ge=1,le=30)]=12,
                                   max_width: Annotated[int, Field(ge=160,le=4096)]=1280,
-                                  views: Literal['bare', 'demo', 'both']='bare', vm_id: str | None = None) -> dict:
+                                  views: Literal['bare', 'demo', 'both']='bare', vm_id: str | None = None,
+                                  endpoint_id: str | None = None, tab_id: str | None = None) -> dict:
         """Start incremental JPEG capture: bare, demo with annotations, or both.
         Each enabled view has its own frame_uri and frame_sequence in the views map.
-        Subscribe to its URI or pass view to console_stream_next. Both share one input stream.
+        Subscribe to its URI or pass view to console_stream_next. For Android and Chrome,
+        pass endpoint_id (and tab_id for Chrome) and use the device's own input tools.
         """
         nonlocal active
         async with lifecycle:
             if active:
                 raise ValueError('Close the current stream first')
-            path, state = target(vm_id) if target else ('', None)
-            item = LiveStream(connection, views, path, state)
+            if target is None and (endpoint_id is not None or tab_id is not None):
+                raise ValueError('This server does not provide endpoint displays')
+            path, state, endpoint = target(vm_id, endpoint_id, tab_id) if target else ('', None, False)
+            item = LiveStream(connection, views, path, state, endpoint)
             try:
                 await item.start(max_fps, max_width)
             except BaseException:
                 await item.close()
                 raise
             active = item
-            return dict(item.metadata(), next_input_sequence=1, max_fps=max_fps,
+            return dict(item.metadata(), next_input_sequence=None if endpoint else 1, max_fps=max_fps,
                         views={name: item.metadata(name) for name in item.views})
 
     @mcp.tool()

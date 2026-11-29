@@ -1,10 +1,11 @@
-import './walkthrough.js';
+import {followWalkthrough} from './walkthrough.js';
 import {SpiceMainConn} from '/spice/main.js';
 import {sessionAPI} from './session_controls.js';
 import {startupLogs} from './startup_logs.js';
 
 const $ = id => document.getElementById(id);
 const surface = $('surface'), frame = $('frame'), stage = $('stage'), display = $('display');
+followWalkthrough(frame)(new URL('walkthrough', location.href));
 const ime = $('ime');
 const heldKeys = new Set();
 let pendingPrintable;

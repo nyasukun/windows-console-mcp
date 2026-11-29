@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/ui/agent_guide.css">
   <link rel="stylesheet" href="/ui/session_controls.css">
   <script type="module" src="/ui/session_controls.js"></script>
+  <link rel="stylesheet" href="/ui/walkthrough.css">
 </head>
 <body>
   <header class="session-bar">
@@ -36,10 +37,6 @@
     <div class="diagnostics"><span>マウス入力</span><output id="metrics" aria-live="off" title="ブラウザの移動回数と QEMU が応答した移動番号"></output></div>
   </section>
   <main id="stage"><div id="startup-log" class="startup-log-panel" hidden></div><div id="frame"><div id="display" inert></div><div id="surface" tabindex="-1"><textarea id="ime" rows="1" wrap="off" aria-label="Windows の画面操作・IME 入力" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></div><span id="marker" hidden></span>
-    <div id="walkthrough" hidden>
-      <div id="demo-caption" hidden><span id="demo-text" role="status" aria-atomic="true"></span><span class="demo-track" aria-hidden="true"><i id="demo-time"></i></span></div>
-      <span id="demo-pointer" aria-hidden="true"></span>
-    </div>
   </div></main>
   <div id="notice" role="status"></div>
   <dialog id="editor" aria-labelledby="editor-title">

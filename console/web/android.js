@@ -3,12 +3,14 @@ import {frameSurface} from './frame_surface.js';
 import {installMedia} from './device_media.js';
 import {startupLogs} from './startup_logs.js';
 import {bindTextInput} from './text_input.js';
+import {followWalkthrough} from './walkthrough.js';
 
 const canvas = document.querySelector('#android-frame');
 const status = document.querySelector('#status');
 const keys = document.querySelectorAll('[data-key]');
 const input = document.querySelector('#android-input');
 const view = document.querySelector('#android-view');
+followWalkthrough(view, canvas)(base + '/walkthrough');
 const textInput = bindTextInput(input, text => {
   for (const chunk of text.match(/[\s\S]{1,2000}/gu)) send({text: chunk});
 }, (event, type) => {

@@ -96,8 +96,10 @@ function bindGuide(guide) {
         : vm.kind === 'android'
           ? 'android_screen で画面を確認し、必要に応じて android_input と android_swipe で操作してください。音声とカメラの接続先は container_media で確認してください。'
           : 'linux_exec で uname -a を実行し、SSH接続とLinuxの状態を確認してください。';
+      const demo = vm.kind === 'linux' ? '' : '\nデモでは console_demo_show と console_demo_clear に同じ endpoint_id' +
+        (vm.kind === 'browser' ? ' と対象タブの tab_id' : '') + ' を指定してください。';
       setup.textContent = 'Windows Console MCP で対象のコンテナを操作してください。endpoint_id は ' + vm.id + ' です。\n' +
-        'vm_inventory で状態を調べ、停止中なら container_start で起動してください。接続できなければ container_logs を確認してください。' + operation;
+        'vm_inventory で状態を調べ、停止中なら container_start で起動してください。接続できなければ container_logs を確認してください。' + operation + demo;
       copySetup.textContent = '起動・接続確認の指示をコピー';
     } else if (vm.id) {
       const prompt = 'Windows Console MCP のツールで操作してください。対象の vm_id は ' + vm.id + ' です。\n';
