@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Android · Windows Console</title>
+  <link rel="stylesheet" href="/ui/startup_logs.css">
+  <link rel="stylesheet" href="/ui/endpoint.css">
+  <script type="module" src="/ui/android.js"></script>
+  <link rel="stylesheet" href="/ui/agent_guide.css">
+  <link rel="stylesheet" href="/ui/session_controls.css">
+  <script type="module" src="/ui/session_controls.js"></script>
+</head>
+<body>
+  <header class="session-header"><strong data-session-name>Android</strong><span id="status" role="status">接続中</span><div data-session-controls role="group" aria-label="共通のコンソール操作"></div></header>
+  <main class="device-console">
+    <section id="android-view" aria-label="Androidの画面">
+      <div id="startup-log" class="startup-log-panel" hidden></div>
+      <canvas id="android-frame" aria-label="Androidのタッチ画面" hidden></canvas>
+      <textarea id="android-input" class="remote-input" rows="1" wrap="off" autocomplete="off"
+        autocapitalize="off" spellcheck="false" aria-label="Androidへのキーボード・IME入力"></textarea>
+    </section>
+    <aside class="device-controls" aria-label="Android操作">
+      <h1>Android操作</h1>
+      <div class="button-group" role="group" aria-label="ナビゲーション">
+        <button type="button" data-key="GoBack" disabled>戻る</button>
+        <button type="button" data-key="GoHome" disabled>ホーム</button>
+        <button type="button" data-key="AppSwitch" disabled>履歴</button>
+      </div>
+      <div class="button-group" role="group" aria-label="端末ボタン">
+        <button type="button" data-key="Power" disabled>電源</button>
+        <button type="button" data-key="AudioVolumeDown" disabled>音量 −</button>
+        <button type="button" data-key="AudioVolumeUp" disabled>音量 ＋</button>
+      </div>
+      <section id="media-controls"></section>
+    </aside>
+  </main>
+</body>
+</html>

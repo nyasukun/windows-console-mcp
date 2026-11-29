@@ -5,20 +5,22 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Windows Console</title>
   <link rel="stylesheet" href="/ui/style.css">
+  <link rel="stylesheet" href="/ui/startup_logs.css">
+  <link rel="stylesheet" href="/ui/agent_guide.css">
+  <link rel="stylesheet" href="/ui/session_controls.css">
+  <script type="module" src="/ui/session_controls.js"></script>
 </head>
 <body>
   <header class="session-bar">
-    <div class="identity"><span class="device" data-icon="monitor"></span><div><strong>Windows 11 Pro</strong><span class="product">Windows Console</span></div></div>
+    <div class="identity"><span class="device" data-icon="monitor"></span><div><strong data-session-name>Windows 11 Pro</strong><span class="product">Windows Console</span></div></div>
     <span id="status" role="status">接続待ち</span>
-    <button id="reconnect" hidden>再接続</button>
     <nav aria-label="セッションの操作">
-      <a class="manager-link" href="/vms/">VM 管理</a>
       <button id="compose" aria-label="日本語入力" class="compose" title="日本語入力"><span data-icon="type"></span><span>日本語入力</span></button>
       <div class="group" aria-label="クリップボード">
         <button id="paste" title="Windows に貼り付け" aria-label="Windows に貼り付け" data-icon="paste"></button>
         <button id="copy" title="Windows の選択をコピー" aria-label="Windows の選択をコピー" data-icon="copy"></button>
       </div>
-      <button id="full" title="全画面" aria-label="全画面" data-icon="expand"></button>
+      <div data-session-controls role="group" aria-label="共通のコンソール操作"></div>
       <button id="menu-trigger" popovertarget="session-menu" aria-label="セッションメニュー" aria-keyshortcuts="Control+Alt+Home" title="セッションメニュー (Ctrl + Alt + Home)" data-icon="settings"></button>
     </nav>
   </header>
@@ -33,7 +35,7 @@
     <button data-shortcut="secure">セキュリティ画面<kbd>Ctrl + Alt + Del</kbd></button>
     <div class="diagnostics"><span>マウス入力</span><output id="metrics" aria-live="off" title="ブラウザの移動回数と QEMU が応答した移動番号"></output></div>
   </section>
-  <main id="stage"><div id="frame"><div id="display" inert></div><div id="surface" tabindex="-1"><textarea id="ime" rows="1" wrap="off" aria-label="Windows の画面操作・IME 入力" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></div><span id="marker" hidden></span>
+  <main id="stage"><div id="startup-log" class="startup-log-panel" hidden></div><div id="frame"><div id="display" inert></div><div id="surface" tabindex="-1"><textarea id="ime" rows="1" wrap="off" aria-label="Windows の画面操作・IME 入力" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></div><span id="marker" hidden></span>
     <div id="walkthrough" hidden>
       <div id="demo-caption" hidden><span id="demo-text" role="status" aria-atomic="true"></span><span class="demo-track" aria-hidden="true"><i id="demo-time"></i></span></div>
       <span id="demo-pointer" aria-hidden="true"></span>

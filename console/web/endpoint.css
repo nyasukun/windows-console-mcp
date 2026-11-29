@@ -22,9 +22,68 @@ button:hover { background: #324561 }
 .tab-pair button { border: 0; background: transparent }
 .tab-pair button:first-child { max-width: 14rem; white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
 #address-form { display: flex; gap: .45rem; padding: .5rem .65rem; border-bottom: 1px solid var(--line) }
+.navigation-buttons { display: flex; gap: .3rem; flex-shrink: 0 }
+.navigation-buttons button { min-width: 2.25rem; padding-inline: .45rem }
+.navigation-buttons button:disabled { opacity: .45; cursor: default }
+#import-result { align-self: center; white-space: nowrap; font-size: .82rem }
 #address { flex: 1; min-width: 0; background: #121927 }
-#browser-view { flex: 1; min-height: 0; position: relative; display: grid; place-items: center; overflow: hidden; background: #080c14 }
+#browser-view { flex: 1; min-height: 0; position: relative; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; overflow: hidden; background: #080c14 }
 #page-frame { max-width: 100%; max-height: 100%; object-fit: contain; user-select: none; touch-action: none }
 #page-frame[hidden] { display: none }
-#page-input { position: absolute; left: -1px; width: 1px; height: 1px; bottom: 0; opacity: 0 }
-#terminal { flex: 1; min-height: 0; padding: 8px; overflow: hidden; background: #0c111a }
+.remote-input {
+  position: absolute; pointer-events: none; opacity: 0;
+  left: clamp(0px, var(--ime-x, 50%), max(0px, 100% - 2px));
+  top: clamp(0px, var(--ime-y, 50%), max(0px, 100% - 30px));
+  width: 2px; height: 30px; margin: 0; padding: 3px 6px; overflow: hidden; resize: none;
+  font: 16px/22px system-ui, sans-serif; border: 1px solid transparent; outline: none;
+}
+.remote-input.preedit {
+  --preedit-width: min(var(--ime-width, 8em), 100%);
+  opacity: 1; width: var(--preedit-width);
+  left: clamp(0px, var(--ime-x, 50%), max(0px, 100% - var(--preedit-width)));
+  color: #edf1fa; background: #202b3e; border-color: #a9caff; border-radius: 5px;
+  box-shadow: 0 2px 8px #0005;
+}
+#terminal { flex: 1; min-height: 0; padding: 8px; overflow: hidden; background: #0c111a; position: relative }
+:is(#import-dialog, #extensions-dialog, #copy-dialog) { width: min(520px, calc(100% - 24px)); border: 1px solid var(--line); border-radius: 9px; background: #181f2d; color: inherit }
+:is(#import-dialog, #extensions-dialog, #copy-dialog) h2 { margin: 0; font-size: 1.15rem }
+:is(#import-dialog, #extensions-dialog, #copy-dialog) label { display: grid; gap: .3rem; margin-block: .8rem }
+:is(#import-dialog, #extensions-dialog, #copy-dialog) textarea { resize: vertical; padding: .5rem; font: .9rem ui-monospace, monospace; background: #101520; color: inherit }
+:is(#import-dialog, #extensions-dialog, #copy-dialog) footer { display: flex; justify-content: flex-end; gap: .55rem }
+#copy-text { width: 100%; margin-block: .75rem }
+#extension-list li + li { margin-top: .4rem }
+#import-error { color: #ffd0d0 }
+@media (max-width: 850px) {
+  #address-form { flex-wrap: wrap }
+  #address { flex-basis: 65% }
+}
+.device-console {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(15rem, 20rem);
+  flex: 1; min-height: 0;
+}
+#android-view {
+  position: relative;
+  display: grid; place-items: center; min-height: 0; min-width: 0; overflow: hidden;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr); background: #080c14;
+}
+#android-frame { max-inline-size: 100%; max-block-size: 100%; user-select: none; touch-action: none }
+.device-controls { min-height: 0; overflow: auto; padding: 1rem; border-inline-start: 1px solid var(--line) }
+.device-controls h1 { font-size: 1rem; margin: 0 0 .75rem }
+.device-controls .button-group { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .75rem }
+@media (max-width: 680px) {
+  .device-console { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto }
+  .device-controls { max-height: 36vh; border-inline-start: 0; border-block-start: 1px solid var(--line) }
+}
+#media-controls summary { cursor: pointer; white-space: nowrap; padding: .42rem .6rem }
+#media-controls .button-group { display: flex; flex-wrap: wrap; gap: .35rem }
+#media-controls button[aria-pressed="true"] { background: #284d70; border-color: #a9caff }
+.media-status { font-size: .85rem; color: #aec3df; margin-block: .4rem }
+.camera-destination { display: flex; gap: .5rem; align-items: center; margin: .4rem 0 .75rem }
+.camera-destination select { font: inherit; color: inherit; background: #202b3e; border: 1px solid var(--line); padding: .2rem .4rem }
+.camera-preview { display: block; width: 100%; max-width: 16rem; border-radius: 6px }
+#address-form #media-controls { position: relative }
+#address-form #media-controls details[open] {
+  position: absolute; right: 0; z-index: 1; min-width: 16rem; padding: 0 .5rem .5rem;
+  background: #181f2d; border: 1px solid var(--line); border-radius: 6px;
+}
+#address-form #media-controls { min-width: 7.5rem }

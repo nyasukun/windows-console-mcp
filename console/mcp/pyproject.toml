@@ -9,4 +9,7 @@ dependencies = [
     "cryptography>=43",
     "pycdlib>=1.14,<2",
     "asyncssh>=2.20,<3",
+    "websockets>=14,<17",
+    "grpcio>=1.70,<2",
+    "protobuf>=5,<8",
 ]

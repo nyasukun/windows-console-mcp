@@ -6,3 +6,13 @@
 !containers/
 !containers/Dockerfile
 !containers/relay.py
+!containers/chrome_pipe.py
+!containers/chrome_media.sh
+!containers/pulse_setup.sh
+!containers/container_audio.py
+!containers/virtual_camera.py
+!containers/android-nvidia/
+!containers/android-nvidia/Dockerfile
+!containers/android-nvidia/patch-runtime.py
+!containers/android-nvidia/start.py
+**/__pycache__

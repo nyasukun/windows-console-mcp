@@ -1,0 +1,27 @@
+[data-session-controls] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem .65rem;
+  margin-inline-start: auto;
+}
+[data-session-controls] a { margin-inline-start: 0; color: #a9caff }
+[data-session-controls] button {
+  padding: .36rem .55rem;
+  border: 1px solid #485670;
+  border-radius: 6px;
+  background: #202b3e;
+  color: #edf1fa;
+}
+[data-session-controls] button:hover { background: #324561 }
+[data-session-name] { max-width: min(60vw, 30rem); overflow-wrap: anywhere }
+.session-header, .session-bar { flex-wrap: wrap }
+#startup-dialog {
+  background: #181f2d;
+  color: #edf1fa;
+  border: 1px solid #485670;
+  border-radius: 9px;
+  padding: 1rem;
+}
+#startup-dialog::backdrop { background: #060911a8 }
+#startup-dialog form { display: flex; justify-content: flex-end; margin-top: 1rem }

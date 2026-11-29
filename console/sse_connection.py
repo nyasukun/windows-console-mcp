@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from control_config import SERVICE_STATE
@@ -50,3 +51,14 @@ def sse_connection(reveal=False):
         return result
     except (OSError, KeyError, json.JSONDecodeError):
         return None
+
+
+sse_authority = ContextVar('sse_authority', default=None)
+
+
+def wss_base():
+    if authority := sse_authority.get():
+        return f'wss://{authority}'
+    if connection := sse_connection():
+        return 'wss://' + connection['url'].removeprefix('https://').removesuffix('/sse')
+    return None

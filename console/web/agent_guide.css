@@ -1,0 +1,10 @@
+#agent-guide { border: 1px solid #485670; border-radius: 12px; padding: 22px; background: #181f2d; color: inherit; width: min(660px, 100% - 24px); max-height: calc(100dvh - 24px) }
+.guide-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px }
+#agent-guide section { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--border, #485670) }
+#agent-guide section p { margin-top: 9px }
+#agent-guide summary { cursor: pointer; color: var(--blue, #a9caff) }
+#agent-guide pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; border: 1px solid var(--border, #485670); border-radius: 6px; background: #101520; font-size: .86rem }
+#copy-feedback { min-height: 1.6em; margin-top: 8px; color: var(--blue, #a9caff) }
+#agent-guide::backdrop { background: #060911a8 }
+#agent-guide a { color: var(--blue, #a9caff) }
+#agent-guide h2 { margin: 0 }

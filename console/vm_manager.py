@@ -139,8 +139,8 @@ class VMManager:
                 raise Conflict('別のVM管理操作が進行中です') from exc
             yield self.read()
 
-    def images(self):
-        names = self.read().get('iso_names', {})
+    def images(self, inventory=None):
+        names = (self.read() if inventory is None else inventory).get('iso_names', {})
         result = []
         for path in sorted(self.media.glob('*')):
             if self.is_iso(path):
@@ -309,11 +309,11 @@ class VMManager:
     def vm_container(self, vm):
         return vm.get('legacy_container') or self.name('vm', vm['id'])
 
-    def statuses(self):
+    def statuses(self, inventory=None):
         output = self.docker('container', 'ls', '--all', '--filter', 'label=' + self.label,
                              '--format', '{{.Names}} {{.State}}')
         statuses = dict(line.split() for line in output.splitlines())
-        for vm in self.read()['vms'].values():
+        for vm in (self.read() if inventory is None else inventory)['vms'].values():
             if container := vm.get('legacy_container'):
                 legacy = self.docker('container', 'ls', '--all', '--no-trunc', '--filter', 'id=' + container,
                                      '--format', '{{.ID}} {{.State}}')
@@ -324,7 +324,7 @@ class VMManager:
         inventory = self.read()
         error = None
         try:
-            statuses = self.statuses()
+            statuses = self.statuses(inventory)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
             statuses, error = {}, str(exc)
         def container_status(kind, ident):
@@ -350,7 +350,7 @@ class VMManager:
                      for item in inventory['endpoints'].values()]
         return {'templates': list(inventory['templates'].values()), 'vms': vms,
                 'endpoints': endpoints,
-                'topologies': topologies, 'images': self.images(),
+                'topologies': topologies, 'images': self.images(inventory),
                 'docker_error': error}
 
     def save_template(self, name, image_id, vcpus, ram_mib, disk_gib, template_id=None):
@@ -428,6 +428,32 @@ class VMManager:
             raise ValueError('一覧から対象のコンテナを指定してください')
         return item
 
+    def session_target(self, resource, ident):
+        if resource == 'vms':
+            return self.vm(ident)
+        if resource == 'endpoints':
+            return self.endpoint(ident)
+        raise ValueError('セッションの種類が無効です')
+
+    def log_container(self, resource, ident):
+        item = self.session_target(resource, ident)
+        if resource == 'vms':
+            return self.vm_container(item), item.get('legacy_container')
+        return self.endpoint_name(ident), None
+
+    def log_source(self, name, legacy):
+        result = self.docker('container', 'inspect', '--format',
+            '{{.Id}} {{.State.StartedAt}} {{index .Config.Labels "windows-console.manager"}}', name, timeout=5)
+        fields = result.split(maxsplit=2)
+        if len(fields) < 2 or (fields[0] != legacy and fields[2:] != [self.scope]):
+            raise ValueError('管理対象のコンテナを確認できません')
+        return tuple(fields[:2])
+
+    def session_logs(self, resource, ident, lines):
+        limit = number(lines, 1, 200, 'ログ行数')
+        container, _ = self.log_source(*self.log_container(resource, ident))
+        return self.docker('container', 'logs', '--tail', str(limit), container)[-65536:]
+
     def endpoint_attachment(self, inv, topology_id, segment, exclude=None):
         attachment = self.attachment(inv, topology_id, segment)
         if not topology_id:
@@ -439,14 +465,29 @@ class VMManager:
                 return dict(attachment, address=str(address))
         raise Conflict('このセグメントにコンテナ用の空きIPアドレスがありません')
 
-    def create_endpoint(self, name, kind, topology_id=None, segment=None):
-        if kind not in ('browser', 'linux'):
+    def create_endpoint(self, name, kind, topology_id=None, segment=None, internet_enabled=False):
+        if kind not in ('browser', 'linux', 'android'):
             raise ValueError('コンテナの種類を指定してください')
+        if type(internet_enabled) is not bool or (internet_enabled and topology_id is not None):
+            raise ValueError('個別NATはトポロジーに接続しないコンテナで設定してください')
         with self.edit() as inv:
             ident = uuid.uuid4().hex[:12]
-            item = dict(id=ident, name=named(name), kind=kind,
+            item = dict(id=ident, name=named(name), kind=kind, internet_enabled=internet_enabled,
                         **self.endpoint_attachment(inv, topology_id, segment))
             inv['endpoints'][ident] = item
+            self.save(inv)
+            return dict(item, status='stopped')
+
+    def set_endpoint_internet(self, endpoint_id, enabled):
+        if type(enabled) is not bool:
+            raise ValueError('インターネット接続の有効・無効を指定してください')
+        with self.edit() as inv:
+            item = inv['endpoints'][endpoint_id]
+            if item['topology_id']:
+                raise Conflict('接続中のトポロジーでインターネット接続を設定してください')
+            name = self.endpoint_name(endpoint_id)
+            self.require_stopped(name, self.statuses())
+            item['internet_enabled'] = enabled
             self.save(inv)
             return dict(item, status='stopped')
 
@@ -467,6 +508,49 @@ class VMManager:
                 self.save(inv)
             return dict(item, status='stopped')
 
+    def prepare_endpoint_project(self, endpoint_id):
+        with self.edit() as inv:
+            return endpoint_runtime.prepare_project(inv['endpoints'][endpoint_id], self.endpoint_dir(endpoint_id))
+
+    def apply_endpoint_project(self, endpoint_id):
+        directory = self.endpoint_dir(endpoint_id)
+        name = self.endpoint_name(endpoint_id)
+        candidate = name + '-candidate'
+        backup = name + '-previous'
+        with self.edit() as inv:
+            item = inv['endpoints'][endpoint_id]
+            statuses = self.statuses()
+            self.require_stopped(name, statuses)
+            if candidate in statuses or backup in statuses:
+                raise Conflict('前回のCompose適用が残っています。Dockerで候補コンテナを確認してください')
+            endpoint_runtime.prepare_project(item, directory)
+            for part in ('home', 'socket'):
+                (directory / part).mkdir(mode=0o700, exist_ok=True)
+            if item['kind'] != 'android':
+                (directory / 'resolv.conf').touch(exist_ok=True)
+            project_id = f'wc-{self.scope}-{endpoint_id}-{uuid.uuid4().hex[:8]}'
+            previous, promoted = False, False
+            try:
+                endpoint_runtime.compose_container(self, item, directory, candidate, project_id)
+                if name in statuses:
+                    self.docker('container', 'rename', name, backup)
+                    previous = True
+                self.docker('container', 'rename', candidate, name)
+                promoted = True
+                item['customized'] = True
+                self.save(inv)
+            except BaseException:
+                if promoted:
+                    self.docker('container', 'rename', name, candidate)
+                if previous:
+                    self.docker('container', 'rename', backup, name)
+                with suppress(RuntimeError, OSError, subprocess.TimeoutExpired):
+                    self.docker('container', 'rm', candidate)
+                raise
+            if previous:
+                self.docker('container', 'rm', backup)
+            return dict(item, status='stopped')
+
     def start_endpoint(self, endpoint_id):
         directory = self.endpoint_dir(endpoint_id)
         name = self.endpoint_name(endpoint_id)
@@ -483,20 +567,36 @@ class VMManager:
                 (directory / part).mkdir(mode=0o700, parents=True, exist_ok=True)
             topology = inv['topologies'].get(item['topology_id'])
             router = self.ensure_router(topology, statuses, self.network_members(inv, topology['id'])) if topology else None
-            resolv = directory / 'resolv.conf'
-            # Keep the bind-mounted file's inode when a stopped endpoint moves.
-            resolv.write_text(f"nameserver {ipaddress.IPv4Network(item['segment'])[1]}\n"
-                              if topology else '')
+            if item['kind'] != 'android':
+                resolv = directory / 'resolv.conf'
+                # Keep the bind-mounted file's inode when a stopped endpoint moves.
+                if topology:
+                    resolver = str(ipaddress.IPv4Network(item['segment'])[1])
+                else:
+                    resolver = '127.0.0.11' if item.get('internet_enabled') else None
+                resolv.write_text(f'nameserver {resolver}\n' if resolver else '')
             socket_path.unlink(missing_ok=True)
-            if name not in statuses or statuses[name] == 'dead':
+            for part in ('pulse.sock', 'camera.sock', 'camera-front.sock', 'camera-back.sock',
+                         'speaker.sock', 'microphone.sock'):
+                (socket_path.parent / part).unlink(missing_ok=True)
+            if (name not in statuses or statuses[name] == 'dead'
+                    or endpoint_runtime.image_needs_upgrade(self, item, name)
+                    or endpoint_runtime.android_dns_needs_update(self, item, name)
+                    or endpoint_runtime.camera_needs_update(self, item, name)):
                 if name in statuses:
                     self.docker('container', 'rm', name)
-                endpoint_runtime.create_container(self, item, directory)
+                if item.get('customized'):
+                    endpoint_runtime.compose_container(self, item, directory, name,
+                                                       f'wc-{self.scope}-{endpoint_id}')
+                else:
+                    endpoint_runtime.create_container(self, item, directory)
+            endpoint_runtime.configure_network(self, item)
             self.docker('container', 'start', name)
             try:
                 if topology:
                     endpoint_runtime.attach(self, item, topology, router)
-                self.wait_container(name, lambda: endpoint_runtime.service_ready(socket_path, item['kind']), 20)
+                self.wait_container(name, lambda: endpoint_runtime.service_ready(socket_path, item['kind']),
+                                    75 if item['kind'] == 'android' else 20)
             except BaseException:
                 with suppress(RuntimeError, OSError, subprocess.TimeoutExpired):
                     self.docker('container', 'stop', '--time', '2', name)
@@ -511,7 +611,8 @@ class VMManager:
             if status == 'paused':
                 self.docker('container', 'unpause', name)
             if status not in STOPPED:
-                self.docker('container', 'stop', '--time', '10', name)
+                self.docker('container', 'stop', '--time', '30' if item['kind'] == 'android' else '10', name,
+                            timeout=40)
                 self.wait_stopped(name, 10)
             return dict(item, status='stopped')
 
@@ -525,6 +626,8 @@ class VMManager:
             self.require_stopped(name, statuses)
             if name in statuses:
                 self.docker('container', 'rm', name)
+            if item['kind'] == 'android':
+                endpoint_runtime.remove_android_volumes(self, endpoint_id)
             if directory.exists():
                 # Linux may have created root-owned paths inside the bind-mounted home.
                 home = directory / 'home'
@@ -535,6 +638,7 @@ class VMManager:
                 shutil.rmtree(directory)
             del inv['endpoints'][endpoint_id]
             self.save(inv)
+            endpoint_runtime.remove_unused_nat(self, inv['endpoints'])
             return {'deleted': endpoint_id}
 
     def network_members(self, inv, topology_id):

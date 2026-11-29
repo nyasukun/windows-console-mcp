@@ -32,18 +32,23 @@ async def relay(reader, writer, port):
                 await stream.wait_closed()
 
 
+async def listen(path, port):
+    path.unlink(missing_ok=True)
+    server = await asyncio.start_unix_server(lambda rd, wr: relay(rd, wr, port), path=path)
+    os.chown(path, int(os.environ['ENDPOINT_UID']), int(os.environ['ENDPOINT_GID']))
+    path.chmod(0o600)
+    return server
+
+
 async def main():
     port = int(sys.argv[1])
     path = Path('/endpoint/socket/service.sock')
-    path.unlink(missing_ok=True)
     child = await asyncio.create_subprocess_exec(*sys.argv[2:])
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, lambda: child.terminate() if child.returncode is None else None)
     try:
-        server = await asyncio.start_unix_server(lambda rd, wr: relay(rd, wr, port), path=path)
-        os.chown(path, int(os.environ['ENDPOINT_UID']), int(os.environ['ENDPOINT_GID']))
-        path.chmod(0o600)
+        server = await listen(path, port)
         async with server:
             return await child.wait()
     finally:

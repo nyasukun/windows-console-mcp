@@ -1,26 +1,44 @@
 """Real Docker/Chrome/SSH/DNS browser workflow."""
 import asyncio
 import base64
+import io
 import json
+import math
 import os
+import re
 import shutil
+import socket
+import struct
 import sys
 import tempfile
 import unittest
+import wave
+import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
+from xml.etree import ElementTree
 
 import pycdlib
+import uvicorn
+import websockets
 from aiohttp.test_utils import TestServer
 from mcp import ClientSession, StdioServerParameters
+from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
-from playwright.async_api import async_playwright, expect
+from PIL import Image
+from playwright.async_api import Error as PlaywrightError, async_playwright, expect
 
 CONSOLE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CONSOLE))
+import endpoint_access
 import server
 from qmp import Monitor
 from vm_manager import VMManager
+
+
+TONE = struct.pack('<960h', *(int(10000 * math.sin(2 * math.pi * i / 48)) for i in range(960)))
 
 
 @unittest.skipUnless(os.environ.get('WINDOWS_CONTAINERS_E2E') == '1',
@@ -41,7 +59,7 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
         browser = await chrome.chromium.launch(executable_path=os.getenv('WINDOWS_E2E_CHROME')
                                                 or shutil.which('google-chrome'))
         self.addAsyncCleanup(browser.close)
-        self.page = await browser.new_page()
+        self.page = await browser.new_page(viewport={'width': 1440, 'height': 1200})
         self.page.set_default_timeout(12000)
         self.page.on('dialog', lambda dialog: dialog.accept())
         params = StdioServerParameters(command=sys.executable, args=[str(CONSOLE / 'mcp/service.py')],
@@ -82,21 +100,24 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
     async def tool(self, tool_name, **args):
         answer = await self.mcp.call_tool(tool_name, args)
         self.assertFalse(answer.isError, answer.content)
-        if answer.content[0].type == 'image':
+        if answer.content and answer.content[0].type == 'image':
             return base64.b64decode(answer.content[0].data)
         if answer.structuredContent is not None:
             return answer.structuredContent.get('result', answer.structuredContent)
-        return json.loads(answer.content[0].text)
+        return json.loads(answer.content[0].text) if answer.content else []
 
-    async def connect_ui(self, name, kind, topology, segment):
+    async def connect_ui(self, name, kind, topology=None, segment=None, internet=False):
         page = self.page
         await page.goto(self.base + '/vms/')
         await page.get_by_role('button', name='コンテナを作成').click()
         dialog = page.get_by_role('dialog', name='コンテナを作成')
         await dialog.get_by_label('コンテナ名').fill(name)
         await dialog.get_by_label('種類').select_option(kind)
-        await dialog.get_by_label('トポロジ', exact=True).select_option(topology)
-        await dialog.get_by_label('セグメント', exact=True).select_option(segment)
+        if topology:
+            await dialog.get_by_label('トポロジ', exact=True).select_option(topology)
+            await dialog.get_by_label('セグメント', exact=True).select_option(segment)
+        elif internet:
+            await dialog.get_by_label('インターネット接続を有効にする（個別NAT）').check()
         await dialog.get_by_role('button', name='作成', exact=True).click()
         await expect(dialog).not_to_be_visible()
         return next(item for item in (await self.tool('vm_inventory'))['endpoints'] if item['name'] == name)
@@ -104,16 +125,801 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
     def card(self, name):
         return self.page.locator('#endpoints .card').filter(has_text=name)
 
+    async def test_shared_console_actions_and_context_for_all_devices(self):
+        (self.manager.media / 'fixture.iso').touch()
+        template = await self.tool('vm_template_save', name='Fixture', image_id='fixture.iso',
+                                   vcpus=2, ram_mib=4096, disk_gib=40)
+        vm = await self.tool('vm_create', name='Windows fixture', template_id=template['id'])
+        devices = [('vms', vm)]
+        for kind in ('browser', 'android', 'linux'):
+            devices.append(('endpoints', await self.tool('container_create', name=kind + ' fixture', kind=kind)))
+        for resource, item in devices:
+            ident = item['id']
+            await self.page.goto(self.base + f'/{resource}/{ident}/console/')
+            await expect(self.page.locator('[data-session-name]')).to_have_text(item['name'])
+            toolbar = self.page.get_by_role('group', name='共通のコンソール操作')
+            for label in ('全画面', '再接続', 'ログ', 'AIエージェントで操作'):
+                await expect(toolbar.get_by_role('button', name=label, exact=True)).to_be_visible()
+            await toolbar.get_by_role('button', name='AIエージェントで操作').click()
+            await expect(self.page.locator('#agent-target')).to_contain_text(ident)
+            await self.page.locator('#agent-guide').get_by_role('button', name='閉じる', exact=True).click()
+            await toolbar.get_by_role('button', name='ログ', exact=True).click()
+            await expect(self.page.get_by_role('dialog', name='ログ', exact=True)).to_be_visible()
+            await self.page.get_by_role('dialog', name='ログ', exact=True).get_by_role('button', name='閉じる').click()
+            await toolbar.get_by_role('link', name='VM・コンテナ管理').click()
+            card = self.page.locator(f'#device-{resource}-{ident}')
+            await expect(card).to_be_focused()
+        names = {tool.name for tool in (await self.mcp.list_tools()).tools}
+        self.assertTrue({'vm_logs', 'container_logs'} <= names)
+
+    async def test_startup_logs_follow_until_ssh_is_ready(self):
+        item = await self.connect_ui('Slow SSH fixture', 'linux')
+        project = await self.tool('container_prepare_project', endpoint_id=item['id'])
+        Path(project['compose']).write_text("""
+services:
+  endpoint:
+    image: windows-console-linux:local
+    command:
+      - sh
+      - -ec
+      - |
+        echo 'Preparing test SSH'
+        sleep 2
+        echo 'Opening test SSH'
+        sleep 2
+        exec python3 /opt/console/relay.py 22 /usr/sbin/sshd -D -e -f /endpoint/ssh/sshd_config
+""")
+        await self.tool('container_apply_project', endpoint_id=item['id'])
+        direct = await self.page.context.browser.new_page()
+        self.addAsyncCleanup(direct.close)
+        await direct.goto(self.base + f'/endpoints/{item["id"]}/console/')
+        await self.card(item['name']).get_by_role('button', name='起動して開く').click()
+        dialog = self.page.get_by_role('dialog', name='起動ログ')
+        await expect(dialog.get_by_text('Preparing test SSH', exact=False)).to_be_visible()
+        await expect(direct.locator('#startup-log')).to_contain_text('Preparing test SSH')
+        await expect(dialog.get_by_text('Opening test SSH', exact=False)).to_be_visible()
+        await self.page.wait_for_url(self.base + f'/endpoints/{item["id"]}/console/')
+        await expect(self.page.locator('#status')).to_have_text('SSH 接続済み')
+        self.assertIn('Opening test SSH', await self.tool('container_logs', endpoint_id=item['id']))
+        await expect(direct.locator('#status')).to_have_text('SSH 接続済み')
+        await expect(direct.locator('#startup-log')).to_be_hidden()
+        await direct.close()
+
+    async def test_failed_start_keeps_container_logs_visible(self):
+        item = await self.connect_ui('Failed SSH fixture', 'linux')
+        project = await self.tool('container_prepare_project', endpoint_id=item['id'])
+        Path(project['compose']).write_text("""
+services:
+  endpoint:
+    image: windows-console-linux:local
+    command: [sh, -c, 'echo "SSH fixture failed to start"; exit 3']
+""")
+        await self.tool('container_apply_project', endpoint_id=item['id'])
+        await self.card(item['name']).get_by_role('button', name='起動', exact=True).click()
+        dialog = self.page.get_by_role('dialog', name='起動ログ')
+        await expect(dialog.get_by_role('button', name='閉じる')).to_be_enabled()
+        await expect(dialog.locator('pre')).to_contain_text('SSH fixture failed to start')
+
+    @unittest.skipUnless(os.getenv('WINDOWS_ANDROID_E2E') == '1', 'requires the NVIDIA Android image')
+    async def test_android_individual_nat_resolves_domains(self):
+        item = await self.tool('container_create', name='Android NAT fixture', kind='android', internet_enabled=True)
+        await self.verify_android_dns(item, '127.0.0.11', 'example.com')
+
+    @unittest.skipUnless(os.getenv('WINDOWS_ANDROID_E2E') == '1', 'requires the NVIDIA Android image')
+    async def test_android_topology_resolves_custom_domains(self):
+        segment = '10.97.10.0/28'
+        topology = await self.tool('vm_topology_save', name='Android DNS fixture', segments=[segment])
+        topology_id = topology['id']
+        host = 'android-peer.endpoint.test'
+        await self.tool('vm_topology_dns_save', topology_id=topology_id,
+                        records=[{'name': host, 'address': '10.97.10.2'}])
+        item = await self.tool('container_create', name='Android topology fixture', kind='android',
+                               topology_id=topology_id, segment=segment)
+        await self.verify_android_dns(item, '10.97.10.1', host, expected='10.97.10.2')
+
+    async def verify_android_dns(self, item, resolver, host, expected=None):
+        ident = item['id']
+        await self.tool('container_start', endpoint_id=ident)
+        name = self.manager.endpoint_name(ident)
+        config = await asyncio.to_thread(self.manager.docker, 'exec', name, 'cat', '/etc/resolv.conf')
+        self.assertIn('nameserver ' + resolver, config.splitlines())
+        self.assertIn('Generated by Docker Engine', config)
+        processes = await asyncio.to_thread(self.manager.docker, 'exec', name, 'ps', '-eo', 'args')
+        launcher = next(line for line in processes.splitlines() if line.startswith('/opt/android/emulator/qemu/'))
+        self.assertNotIn('-dns-server', launcher)
+        adb = ('exec', '--user', '1300:1301', '--env', 'HOME=/home/androidusr', name, 'adb')
+        await asyncio.to_thread(self.manager.docker, *adb, 'wait-for-device', timeout=45)
+        async with asyncio.timeout(45):
+            while True:
+                output = await asyncio.to_thread(self.manager.docker, *adb, 'shell',
+                    f'ping -c1 -W2 {host} 2>&1; true', timeout=12)
+                if output.startswith(f'PING {host} ('):
+                    if expected:
+                        self.assertIn(f'({expected})', output.splitlines()[0])
+                    return
+                await asyncio.sleep(2)
+
+    @unittest.skipUnless(os.getenv('WINDOWS_ANDROID_E2E') == '1', 'requires the NVIDIA Android image')
+    async def test_android_japanese_ime_commits_in_guest(self):
+        item = await self.tool('container_create', name='Android IME fixture', kind='android')
+        ident = item['id']
+        await self.tool('container_start', endpoint_id=ident)
+        adb = ('exec', '--user', '1300:1301', '--env', 'HOME=/home/androidusr',
+               self.manager.endpoint_name(ident), 'adb')
+
+        async def android(*args, timeout=25):
+            return await asyncio.to_thread(self.manager.docker, *adb, *args, timeout=timeout)
+
+        async def elements():
+            xml = await android('shell', 'uiautomator dump /data/local/tmp/ime.xml >/dev/null; cat /data/local/tmp/ime.xml')
+            return list(ElementTree.fromstring(xml).iter('node'))
+
+        await android('wait-for-device', timeout=50)
+        async with asyncio.timeout(45):
+            while await android('shell', 'getprop', 'sys.boot_completed') != '1':
+                await asyncio.sleep(.5)
+        await android('shell', 'input', 'keyevent', '82')
+        await android('shell', 'am', 'start', '-W', '-a', 'android.settings.WIFI_SETTINGS')
+        nodes = await elements()
+        add_network = next((node for node in nodes if node.get('text') == 'Add network'), None)
+        self.assertIsNotNone(add_network, [node.get('text') for node in nodes if node.get('text')])
+        x1, y1, x2, y2 = map(int, re.findall(r'\d+', add_network.get('bounds')))
+        await android('shell', 'input', 'tap', str((x1 + x2) // 2), str((y1 + y2) // 2))
+        focused = next((node for node in await elements() if node.get('class') == 'android.widget.EditText'), None)
+        self.assertIsNotNone(focused)
+        x1, y1, x2, y2 = map(int, re.findall(r'\d+', focused.get('bounds')))
+        page = self.page
+        dimensions = None
+
+        def receive(payload):
+            nonlocal dimensions
+            if isinstance(payload, str) and 'width' in (message := json.loads(payload)):
+                dimensions = message
+
+        page.on('websocket', lambda ws: ws.on('framereceived', receive)
+                if ws.url.endswith('/android/display') else None)
+        await page.goto(self.base + f'/endpoints/{ident}/console/')
+        canvas = page.locator('#android-frame')
+        await expect(canvas).to_be_visible()
+        bounds = await canvas.bounding_box()
+        await canvas.click(position={
+            'x': (x1 + x2) / 2 * bounds['width'] / dimensions['width'],
+            'y': (y1 + y2) / 2 * bounds['height'] / dimensions['height'],
+        })
+        input_box = page.locator('#android-input')
+        await expect(input_box).to_be_focused()
+        english = 'Hello 123!'
+        await page.keyboard.type(english)
+        cdp = await page.context.new_cdp_session(page)
+        text = '今日の日本語'
+        await cdp.send('Input.imeSetComposition', {'text': 'きょうのにほんご', 'selectionStart': 8, 'selectionEnd': 8})
+        await expect(input_box).to_have_class(re.compile(r'\bpreedit\b'))
+        await cdp.send('Input.insertText', {'text': text})
+        for _ in range(5):
+            nodes = await elements()
+            values = [node.get('text') for node in nodes if node.get('class') == 'android.widget.EditText']
+            if english + text in values:
+                break
+            await asyncio.sleep(.25)
+        else:
+            self.fail(f'Android did not receive the English and Japanese text: {values}')
+
+    @unittest.skipUnless(os.getenv('WINDOWS_ANDROID_E2E') == '1', 'requires the NVIDIA Android image')
+    async def test_android_management_screen_and_input(self):
+        item = await self.connect_ui('Android fixture', 'android')
+        await self.tool('container_start', endpoint_id=item['id'])
+        sent = []
+
+        def track_socket(ws):
+            if ws.url.endswith('/android/display'):
+                ws.on('framesent', lambda payload: sent.append(payload))
+
+        self.page.on('websocket', track_socket)
+        await self.page.goto(self.base + f'/endpoints/{item["id"]}/console/')
+        await expect(self.page.get_by_role('button', name='ホーム', exact=True)).to_be_visible()
+        canvas = self.page.locator('#android-frame')
+        await expect(canvas).to_be_visible(timeout=45000)
+        bounds = await canvas.bounding_box()
+        await self.page.mouse.move(bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 2)
+        await self.page.mouse.down()
+        await self.page.mouse.move(bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 3, steps=5)
+        await self.page.mouse.up()
+        async with asyncio.timeout(3):
+            while not sent or json.loads(sent[-1]).get('pressed') is not False:
+                await asyncio.sleep(.02)
+        events = [json.loads(payload) for payload in sent]
+        self.assertGreaterEqual(len(events), 2)
+        self.assertTrue(events[0]['pressed'])
+        self.assertFalse(events[-1]['pressed'])
+        self.assertTrue(all(type(event['x']) is int and type(event['y']) is int
+                            and event['x'] >= 0 and event['y'] >= 0 for event in events))
+        await expect(self.page.locator('#status')).to_have_text('接続済み')
+        self.assertTrue(await self.page.evaluate('''
+            document.querySelector('#android-frame').getBoundingClientRect().right <=
+            document.querySelector('.device-controls').getBoundingClientRect().left
+        '''))
+        await self.page.get_by_role('button', name='履歴', exact=True).click()
+        await self.tool('android_input', endpoint_id=item['id'], event={'key': 'GoHome'})
+        await self.tool('android_swipe', endpoint_id=item['id'], start_x=450, start_y=1200,
+                        end_x=450, end_y=600, duration_ms=200)
+        picture = await self.tool('android_screen', endpoint_id=item['id'])
+        self.assertTrue(picture.startswith(b'\x89PNG\r\n\x1a\n'))
+        formats = await self.tool('container_media', endpoint_id=item['id'])
+        self.assertEqual(formats['channels']['speaker']['encoding'], 'pcm_s16le')
+
+        adb = ('docker', 'exec', '-i', '--user', '1300:1301', '--env', 'HOME=/home/androidusr',
+               self.manager.endpoint_name(item['id']), 'adb')
+
+        async def android(*args, data=None):
+            process = await asyncio.create_subprocess_exec(
+                *adb, *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(process.communicate(data), 20)
+            self.assertEqual(process.returncode, 0, (stdout, stderr))
+            return stdout
+
+        await android('root')
+        await android('wait-for-device')
+        surface = await android('shell', 'dumpsys SurfaceFlinger')
+        self.assertRegex(surface, rb'(?m)^GLES:.*NVIDIA')
+        sound = io.BytesIO()
+        with wave.open(sound, 'wb') as wav:
+            wav.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
+            wav.writeframes(TONE * 100)
+        await android('shell', 'cat > /data/local/tmp/console-tone.wav', data=sound.getvalue())
+        url = self.base.replace('http://', 'ws://') + f'/api/endpoints/{item["id"]}/media/'
+        async with websockets.connect(url + 'speaker', origin=self.base) as stream:
+            playing = asyncio.create_task(android('shell', 'tinyplay /data/local/tmp/console-tone.wav'))
+            try:
+                async with asyncio.timeout(10):
+                    while not any(await stream.recv()):
+                        pass
+            finally:
+                await playing
+
+        async with websockets.connect(url + 'microphone', origin=self.base) as stream:
+            for _ in range(25):
+                await stream.send(TONE)
+                await asyncio.sleep(.02)
+            recording = asyncio.create_task(android('shell',
+                'tinycap /data/local/tmp/console-mic.wav -D 0 -d 0 -c 1 -r 48000 -b 16 -T 3'))
+            try:
+                for _ in range(160):
+                    await stream.send(TONE)
+                    await asyncio.sleep(.02)
+            finally:
+                await recording
+        with wave.open(io.BytesIO(await android('exec-out', 'cat /data/local/tmp/console-mic.wav')), 'rb') as wav:
+            pcm = wav.readframes(wav.getnframes())
+        self.assertGreater(max(abs(sample) for sample, in struct.iter_unpack('<h', pcm)), 1000)
+
+    async def test_chrome_media_carries_guest_audio_and_microphone(self):
+        item = await self.tool('container_create', name='Media fixture', kind='browser')
+        ident = item['id']
+        await self.tool('container_start', endpoint_id=ident)
+        media = await self.tool('container_media', endpoint_id=ident)
+        self.assertTrue(media['channels']['speaker']['available'])
+        tab = (await self.tool('browser_tabs', endpoint_id=ident))[0]
+        async with endpoint_access.devtools(self.manager, ident, tab['id']) as remote:
+            container = self.manager.endpoint_name(ident)
+            await asyncio.to_thread(self.manager.docker, 'exec', '-d', container, 'python3', '-m', 'http.server',
+                                    '8020', '--bind', '127.0.0.1', '--directory', '/opt/console')
+            # getUserMedia requires a trustworthy origin in the guest Chrome as well.
+            origin = 'http://127.0.0.1:8020'
+            async with asyncio.timeout(5):
+                while (await remote.call('Page.navigate', {'url': origin})).get('errorText'):
+                    await asyncio.sleep(.1)
+                while (await remote.call('Runtime.evaluate', {'expression': 'location.origin'}))['result'].get('value') != origin:
+                    await asyncio.sleep(.1)
+            base = self.base.replace('http://', 'ws://') + f'/api/endpoints/{ident}'
+            display = await self.enterAsyncContext(websockets.connect(
+                base + '/browser/display/' + tab['id'], origin=self.base))
+            await display.send(json.dumps({'type': 'media-permission', 'id': 1, 'enabled': True,
+                                           'channel': 'microphone', 'origin': origin}))
+            async with asyncio.timeout(5):
+                while isinstance(reply := await display.recv(), bytes):
+                    pass
+            self.assertEqual(json.loads(reply), {'permission': 1, 'error': None})
+            await remote.call('Runtime.evaluate', {'userGesture': True, 'expression': '''
+                window.testAudio = new AudioContext();
+                window.oscillator = testAudio.createOscillator();
+                oscillator.connect(testAudio.destination);
+                oscillator.start();
+            '''})
+            await self.page.goto(self.base + f'/endpoints/{ident}/console/')
+            await self.page.get_by_text('音声・カメラ', exact=True).click()
+            speaker = self.page.get_by_role('button', name='スピーカー', exact=True)
+            await speaker.click()
+            await expect(speaker).to_have_attribute('aria-pressed', 'true')
+            await speaker.click()
+            setup = await remote.call('Runtime.evaluate', {'userGesture': True, 'awaitPromise': True, 'expression': '''
+                navigator.mediaDevices.getUserMedia({audio: {
+                    echoCancellation: false, noiseSuppression: false, autoGainControl: false
+                }}).then(stream => {
+                    window.testMicrophone = stream;
+                    window.inputAudio = new AudioContext();
+                    window.analyser = inputAudio.createAnalyser();
+                    const silent = inputAudio.createGain();
+                    silent.gain.value = 0.01;
+                    inputAudio.createMediaStreamSource(stream).connect(analyser).connect(silent).connect(inputAudio.destination);
+                    return stream.getAudioTracks()[0].label;
+                })
+            '''})
+            self.assertNotIn('exceptionDetails', setup, setup)
+            url = self.base.replace('http://', 'ws://') + f'/api/endpoints/{ident}/media/speaker'
+            async with websockets.connect(url, origin=self.base) as stream:
+                async with asyncio.timeout(15):
+                    while True:
+                        frame = await stream.recv()
+                        self.assertIsInstance(frame, bytes)
+                        self.assertEqual(len(frame), 1920)
+                        if any(frame):
+                            break
+            audio_url = url.removesuffix('speaker') + 'microphone'
+            async with websockets.connect(audio_url, origin=self.base) as stream:
+                await remote.call('Runtime.evaluate', {'expression': 'oscillator.stop()'})
+                async with asyncio.timeout(10):
+                    for index in range(240):
+                        await stream.send(TONE)
+                        await asyncio.sleep(.02)
+                        if index % 20 or index < 60:
+                            continue
+                        result = await remote.call('Runtime.evaluate', {'returnByValue': True, 'expression': '''(() => {
+                            const bins = new Float32Array(analyser.frequencyBinCount);
+                            analyser.getFloatFrequencyData(bins);
+                            const tone = Math.round(1000 * analyser.fftSize / inputAudio.sampleRate);
+                            const max = Math.max(...bins);
+                            return {level: Math.max(-150, ...bins.slice(tone - 1, tone + 2)),
+                                    time: inputAudio.currentTime, max: Math.max(-150, max),
+                                    peak: bins.indexOf(max), state: inputAudio.state};
+                        })()'''})
+                        self.assertNotIn('exceptionDetails', result, result)
+                        signal = result['result']['value']
+                        if signal['level'] > -50:
+                            break
+                    else:
+                        details = await asyncio.to_thread(self.manager.docker, 'exec', container, 'pactl',
+                                                          'list', 'short', 'source-outputs')
+                        self.fail(f'Chrome did not record the injected 1 kHz tone: {signal}\n{details}')
+
+    @unittest.skipUnless(os.getenv('WINDOWS_CHROME_CAMERA_DEVICE'), 'requires a free V4L2 loopback camera')
+    async def test_chrome_camera_receives_web_console_video(self):
+        item = await self.tool('container_create', name='Chrome camera fixture', kind='browser')
+        ident = item['id']
+        (self.manager.state / 'camera-devices.json').write_text(
+            json.dumps({ident: os.environ['WINDOWS_CHROME_CAMERA_DEVICE']}))
+        await self.tool('container_start', endpoint_id=ident)
+        container = self.manager.endpoint_name(ident)
+        await asyncio.to_thread(self.manager.docker, 'exec', '-d', container, 'python3', '-m', 'http.server',
+                                '8020', '--bind', '127.0.0.1', '--directory', '/opt/console')
+        origin = 'http://127.0.0.1:8020'
+        page = self.page
+        await page.add_init_script('''
+            navigator.mediaDevices.getUserMedia = async () => {
+                const canvas = document.createElement('canvas');
+                canvas.width = 640;
+                canvas.height = 480;
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = 'lime';
+                const paint = () => ctx.fillRect(0, 0, canvas.width, canvas.height);
+                paint();
+                setInterval(paint, 60);
+                return canvas.captureStream(15);
+            };
+        ''')
+        await page.goto(self.base + f'/endpoints/{ident}/console/')
+        address = page.locator('#address')
+        await address.fill(origin)
+        await address.press('Enter')
+        tab = (await self.tool('browser_tabs', endpoint_id=ident))[0]
+        async with endpoint_access.devtools(self.manager, ident, tab['id']) as remote:
+            async with asyncio.timeout(8):
+                while (await remote.call('Runtime.evaluate', {'expression': 'location.origin'}))['result'].get('value') != origin:
+                    await asyncio.sleep(.1)
+            await page.get_by_text('音声・カメラ', exact=True).click()
+            camera = page.get_by_role('button', name='カメラ', exact=True)
+            await camera.click()
+            await expect(camera).to_have_attribute('aria-pressed', 'true')
+            pixels = await remote.call('Runtime.evaluate', {'awaitPromise': True, 'returnByValue': True, 'expression': '''
+                (async () => {
+                    const video = document.createElement('video');
+                    video.srcObject = await navigator.mediaDevices.getUserMedia({video: true});
+                    await video.play();
+                    await new Promise(resolve => video.requestVideoFrameCallback(resolve));
+                    const canvas = document.createElement('canvas');
+                    canvas.width = canvas.height = 1;
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(video, 0, 0, 1, 1);
+                    video.srcObject.getTracks().forEach(track => track.stop());
+                    return [...ctx.getImageData(0, 0, 1, 1).data];
+                })()
+            '''})
+            self.assertNotIn('exceptionDetails', pixels, pixels)
+            red, green, blue, _ = pixels['result']['value']
+            self.assertTrue(green > 200 and red < 30 and blue < 30, pixels)
+
+            async def permission_states():
+                result = await remote.call('Runtime.evaluate', {'awaitPromise': True, 'returnByValue': True,
+                    'expression': "Promise.all(['camera', 'microphone'].map(name => navigator.permissions.query({name}).then(p => p.state)))"})
+                return result['result']['value']
+
+            async with self.mcp_websockets() as (base, token):
+                headers = {'Authorization': 'Bearer ' + token}
+                sse_url = base.replace('ws://', 'http://') + '/sse'
+                async with sse_client(sse_url, headers=headers) as streams, ClientSession(*streams) as session:
+                    await session.initialize()
+                    tools = {tool.name for tool in (await session.list_tools()).tools}
+                    self.assertIn('container_media', tools)
+                    answer = await session.call_tool('container_media', {'endpoint_id': ident})
+                    self.assertFalse(answer.isError, answer.content)
+                    channels = (answer.structuredContent or json.loads(answer.content[0].text))['channels']
+                    authority = base.replace('ws://', 'wss://')
+                    self.assertEqual(channels['camera']['url'], f'{authority}/media/{ident}/camera')
+                    answer = await session.call_tool('browser_playwright_connection', {'endpoint_id': ident})
+                    self.assertFalse(answer.isError, answer.content)
+                    cdp = answer.structuredContent or json.loads(answer.content[0].text)
+                    self.assertTrue(cdp['cdp_url'].startswith(f'{authority}/cdp/{ident}/'))
+                media_url = base + f'/media/{ident}'
+                with self.assertRaises(websockets.InvalidStatus) as busy:
+                    async with websockets.connect(media_url + f'/camera?tab_id={tab["id"]}', additional_headers=headers):
+                        self.fail('The camera accepted a second writer')
+                self.assertEqual(busy.exception.response.status_code, 503)
+                self.assertIn('使用中', busy.exception.response.body.decode())
+                async with websockets.connect(media_url + f'/microphone?tab_id={tab["id"]}', additional_headers=headers):
+                    self.assertEqual(await permission_states(), ['granted', 'granted'])
+                async with asyncio.timeout(5):
+                    while await permission_states() != ['granted', 'prompt']:
+                        await asyncio.sleep(.05)
+            await camera.click()
+            async with asyncio.timeout(5):
+                while await permission_states() != ['prompt', 'prompt']:
+                    await asyncio.sleep(.05)
+
+    async def test_browser_camera_stream_sends_jpeg_and_stops(self):
+        item = await self.tool('container_create', name='Camera fixture', kind='android')
+        ident = item['id']
+        directory = self.manager.endpoint_dir(ident) / 'socket'
+        directory.mkdir(parents=True)
+        received = {face: asyncio.Queue(maxsize=1) for face in ('front', 'back')}
+        disconnected = {face: asyncio.Event() for face in received}
+
+        async def camera(face, reader, writer):
+            sent = False
+            try:
+                while True:
+                    size = int.from_bytes(await reader.readexactly(4), 'big')
+                    frame = await reader.readexactly(size)
+                    if not sent:
+                        sent = True
+                        received[face].put_nowait(frame)
+            except asyncio.IncompleteReadError:
+                if sent:
+                    disconnected[face].set()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        def controller(reader, writer):
+            writer.close()
+
+        async with (await asyncio.start_unix_server(controller, path=directory / 'service.sock'),
+                    await asyncio.start_unix_server(lambda r, w: camera('front', r, w),
+                                                    path=directory / 'camera-front.sock'),
+                    await asyncio.start_unix_server(lambda r, w: camera('back', r, w),
+                                                    path=directory / 'camera-back.sock')):
+            async with async_playwright() as playwright:
+                chrome = await playwright.chromium.launch(executable_path=os.getenv('WINDOWS_E2E_CHROME')
+                    or shutil.which('google-chrome'), args=['--use-fake-device-for-media-stream'])
+                try:
+                    page = await chrome.new_page(permissions=['camera'])
+                    await page.add_init_script('''
+                        navigator.mediaDevices.getUserMedia = async () => {
+                            const canvas = document.createElement('canvas');
+                            canvas.width = 960;
+                            canvas.height = 480;
+                            const ctx = canvas.getContext('2d');
+                            const paint = () => {
+                                for (const [color, x, width] of [['red', 0, 160], ['lime', 160, 640], ['blue', 800, 160]]) {
+                                    ctx.fillStyle = color;
+                                    ctx.fillRect(x, 0, width, 480);
+                                }
+                            };
+                            paint();
+                            setInterval(paint, 65);
+                            return canvas.captureStream(15);
+                        };
+                    ''')
+                    await page.goto(self.base + f'/endpoints/{ident}/console/')
+                    await page.get_by_text('音声・カメラ', exact=True).click()
+                    button = page.get_by_role('button', name='カメラ', exact=True)
+                    destination = page.get_by_label('カメラの送信先')
+                    for face, expected in [('front', ('front',)), ('back', ('back',)), ('both', ('front', 'back'))]:
+                        await destination.select_option(face)
+                        await button.click()
+                        await expect(button).to_have_attribute('aria-pressed', 'true')
+                        await expect(page.get_by_label('送信中のカメラ映像')).to_be_visible()
+                        for lens in expected:
+                            disconnected[lens].clear()
+                            frame = await asyncio.wait_for(received[lens].get(), 8)
+                            self.assertTrue(frame.startswith(b'\xff\xd8'))
+                            self.assertLess(len(frame), 256 * 1024)
+                            with Image.open(io.BytesIO(frame)) as image:
+                                self.assertEqual(image.size, (640, 480))
+                                for x in (5, 320, 635):
+                                    red, green, blue = image.getpixel((x, 240))
+                                    self.assertTrue(green > 230 and red < 25 and blue < 25, (x, red, green, blue))
+                        await button.click()
+                        for lens in expected:
+                            await asyncio.wait_for(disconnected[lens].wait(), 5)
+                        for lens in received.keys() - set(expected):
+                            self.assertTrue(received[lens].empty())
+                finally:
+                    await chrome.close()
+            async with self.mcp_websockets() as (base, token):
+                url = base + f'/media/{ident}/camera?facing=back'
+                with self.assertRaises(websockets.InvalidStatus) as rejected:
+                    async with websockets.connect(url):
+                        self.fail('Camera accepted a connection without the MCP bearer token')
+                self.assertEqual(rejected.exception.response.status_code, 403)
+                async with websockets.connect(url, additional_headers={'Authorization': 'Bearer ' + token}) as ws:
+                    await ws.send(frame)
+                    self.assertEqual(await asyncio.wait_for(received['back'].get(), 5), frame)
+                    self.assertTrue(received['front'].empty())
+
+    async def test_chrome_navigation_controls_use_tab_history(self):
+        item = await self.tool('container_create', name='Navigation fixture', kind='browser')
+        ident = item['id']
+        await self.tool('container_start', endpoint_id=ident)
+        page = self.page
+        await page.goto(self.base + f'/endpoints/{ident}/console/')
+        back = page.get_by_role('button', name='戻る', exact=True)
+        forward = page.get_by_role('button', name='進む', exact=True)
+        reload = page.get_by_role('button', name='再読み込み', exact=True)
+        await expect(reload).to_be_enabled()
+        await expect(back).to_be_disabled()
+        await expect(forward).to_be_disabled()
+        tab = (await self.tool('browser_tabs', endpoint_id=ident))[0]
+        async with endpoint_access.devtools(self.manager, ident, tab['id']) as remote:
+            for title in ('First page', 'Second page'):
+                await remote.call('Page.navigate', {'url': 'data:text/html,' + quote(f'<title>{title}</title>')})
+                await expect(page.get_by_role('tab', name=title, exact=True)).to_be_visible()
+            await back.click()
+            await expect(page.get_by_role('tab', name='First page', exact=True)).to_be_visible()
+            await forward.click()
+            await expect(page.get_by_role('tab', name='Second page', exact=True)).to_be_visible()
+            await expect(forward).to_be_disabled()
+            await remote.call('Runtime.evaluate', {'expression': 'document.title = "Before reload"'})
+            await expect(page.get_by_role('tab', name='Before reload', exact=True)).to_be_visible()
+            await reload.click()
+            await expect(page.get_by_role('tab', name='Second page', exact=True)).to_be_visible()
+            self.assertEqual(await self.tool('browser_history', endpoint_id=ident, tab_id=tab['id']),
+                             {'back': True, 'forward': False})
+            await page.get_by_role('button', name='新しいタブ', exact=True).click()
+            original_tab = page.get_by_role('tab', name='Second page', exact=True)
+            await expect(original_tab).to_have_attribute('aria-selected', 'false')
+            await expect(back).to_be_disabled()
+            await expect(forward).to_be_disabled()
+            await original_tab.click()
+            await expect(back).to_be_enabled()
+
+    async def test_chrome_japanese_ime_commits_once(self):
+        item = await self.tool('container_create', name='Japanese IME fixture', kind='browser')
+        ident = item['id']
+        await self.tool('container_start', endpoint_id=ident)
+        tab = (await self.tool('browser_tabs', endpoint_id=ident))[0]
+        fixture = '<title>IME fixture</title><textarea style="margin:40px;width:400px;height:80px"></textarea>'
+        page = self.page
+        async with endpoint_access.devtools(self.manager, ident, tab['id']) as remote:
+            await remote.call('Page.navigate', {'url': 'data:text/html,' + quote(fixture)})
+            await page.goto(self.base + f'/endpoints/{ident}/console/')
+            frame = page.locator('#page-frame')
+            await expect(frame).to_be_visible(timeout=20000)
+            await frame.click(position={'x': 70, 'y': 65})
+            input_box = page.locator('#page-input')
+            await expect(input_box).to_be_focused()
+            self.assertTrue(await input_box.evaluate("""input => input.dispatchEvent(new KeyboardEvent(
+                'keydown', {key:'Process', code:'KeyN', keyCode:229, cancelable:true, bubbles:true}
+            ))"""), 'The initiating IME key must reach the local input method')
+            local = await page.context.new_cdp_session(page)
+
+            async def remote_text():
+                return (await remote.call('Runtime.evaluate', {
+                    'expression': 'document.querySelector("textarea").value', 'returnByValue': True
+                }))['result']['value']
+
+            text = '日本語を入力'
+            for expected in (text, text * 2):
+                await local.send('Input.imeSetComposition', {'text': 'にほんごをにゅうりょく',
+                                                            'selectionStart': 10, 'selectionEnd': 10})
+                await expect(input_box).to_have_class(re.compile(r'\bpreedit\b'))
+                self.assertEqual(await remote_text(), expected[:-len(text)])
+                await local.send('Input.imeSetComposition', {'text': text, 'selectionStart': 6, 'selectionEnd': 6})
+                await local.send('Input.insertText', {'text': text})
+                async with asyncio.timeout(5):
+                    while await remote_text() != expected:
+                        await asyncio.sleep(.05)
+            await local.send('Input.imeSetComposition', {'text': 'とりけし', 'selectionStart': 4, 'selectionEnd': 4})
+            await local.send('Input.imeSetComposition', {'text': '', 'selectionStart': 0, 'selectionEnd': 0})
+            await page.keyboard.type('!')
+            async with asyncio.timeout(5):
+                while await remote_text() != text * 2 + '!':
+                    await asyncio.sleep(.05)
+
+    async def test_chrome_selection_and_extensions(self):
+        item = await self.tool('container_create', name='Extension fixture', kind='browser')
+        ident = item['id']
+        await self.tool('container_start', endpoint_id=ident)
+        page = self.page
+        await page.context.grant_permissions(['clipboard-read', 'clipboard-write'])
+        tab = (await self.tool('browser_tabs', endpoint_id=ident))[0]
+        fixture_html = """
+            <title>Selection fixture</title>
+            <body style="margin:0">
+              <pre style="font:20px monospace;margin:50px 0 0 50px">SELECTED-TEXT</pre>
+              <pre style="font:20px monospace;margin:20px 0 0 50px">SECOND WORD</pre>
+              <textarea style="display:block;margin:20px 0 0 50px">FIELD TEXT</textarea>
+              <script>document.addEventListener('selectionchange', () => {
+                document.title = getSelection().toString() || 'Selection fixture';
+              });</script>
+            </body>
+        """
+        async with endpoint_access.devtools(self.manager, ident, tab['id']) as browser:
+            await browser.call('Page.navigate', {'url': 'data:text/html,' + quote(fixture_html)})
+        await page.goto(self.base + f'/endpoints/{ident}/console/')
+        frame = page.locator('#page-frame')
+        await expect(frame).to_be_visible(timeout=20000)
+        await page.wait_for_function('document.querySelector("#page-frame").width === innerWidth')
+        bounds = await frame.bounding_box()
+        await page.mouse.move(bounds['x'] + 51, bounds['y'] + 63)
+        await page.mouse.down()
+        await page.mouse.move(bounds['x'] + 205, bounds['y'] + 63, steps=8)
+        await page.mouse.up()
+        await expect(page.get_by_role('tab', name='SELECTED-TEXT', exact=True)).to_be_visible()
+        self.assertEqual(await self.tool('browser_selection', endpoint_id=ident, tab_id=tab['id']),
+                         {'text': 'SELECTED-TEXT'})
+        await page.evaluate('navigator.clipboard.writeText("")')
+        await page.get_by_role('button', name='選択テキストをコピー').click()
+        await page.wait_for_function('async () => await navigator.clipboard.readText() === "SELECTED-TEXT"', timeout=5000)
+        # Reproduce a final move that is coalesced into the mouseup position.
+        await frame.dispatch_event('mousedown', {'button': 0, 'buttons': 1, 'detail': 1,
+                                   'clientX': bounds['x'] + 51, 'clientY': bounds['y'] + 106})
+        await frame.dispatch_event('mouseup', {'button': 0, 'buttons': 0, 'detail': 1,
+                                   'clientX': bounds['x'] + 187, 'clientY': bounds['y'] + 106})
+        await expect(page.get_by_role('tab', name='SECOND WORD', exact=True)).to_be_visible()
+        await page.mouse.dblclick(bounds['x'] + 73, bounds['y'] + 106)
+        await expect(page.get_by_role('tab', name='SECOND', exact=True)).to_be_visible()
+        await page.keyboard.press('Control+c')
+        await page.wait_for_function('async () => await navigator.clipboard.readText() === "SECOND"', timeout=5000)
+        await page.mouse.click(bounds['x'] + 78, bounds['y'] + 145)
+        await page.keyboard.press('Meta+a')
+        await page.keyboard.press('Meta+c')
+        await page.wait_for_function('async () => await navigator.clipboard.readText() === "FIELD TEXT"', timeout=5000)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('manifest.json', json.dumps({
+                    'manifest_version': 3, 'name': 'Console extension fixture', 'version': '1.0',
+                    'action': {'default_popup': 'popup.html'},
+                }))
+                archive.writestr('popup.html', '<title>Extension popup fixture</title><p>Loaded</p>')
+            await page.get_by_role('button', name='拡張機能', exact=True).click()
+            await page.get_by_label('拡張機能のZIP').set_input_files(path)
+            await page.get_by_role('button', name='インストール', exact=True).click()
+            dialog = page.get_by_role('dialog', name='拡張機能')
+            await expect(dialog.get_by_text('Console extension fixture', exact=True)).to_be_visible()
+            await dialog.get_by_role('button', name='管理ページを開く').click()
+            await expect(page.get_by_role('textbox', name='アドレス')).to_have_value('chrome://extensions/')
+            managed = next(tab for tab in await self.tool('browser_tabs', endpoint_id=ident)
+                           if tab['url'] == 'chrome://extensions/')
+            self.assertEqual(await self.tool('browser_extension_developer_mode', endpoint_id=ident,
+                                             tab_id=managed['id'], enabled=True), {'enabled': True})
+            extensions = await self.tool('browser_extensions', endpoint_id=ident)
+            fixture = next(ext for ext in extensions if ext['name'] == 'Console extension fixture')
+            await page.get_by_role('button', name='拡張機能', exact=True).click()
+            await dialog.get_by_role('button', name='拡張機能を開く').click()
+            await expect(page.get_by_role('tab', name='Extension popup fixture')).to_be_visible()
+            source = await self.tool('browser_extension_source', endpoint_id=ident,
+                                     extension_id=fixture['id'], path='popup.html')
+            self.assertIn('Loaded', source['text'])
+            self.assertEqual(await self.tool('browser_extension_edit', endpoint_id=ident,
+                extension_id=fixture['id'], changes={'popup.html': '<title>Edited extension</title><p>Updated</p>'}),
+                {'id': fixture['id']})
+            await self.tool('container_stop', endpoint_id=ident)
+            await self.tool('container_start', endpoint_id=ident)
+            async with asyncio.timeout(5):
+                while not (installed := await self.tool('browser_extensions', endpoint_id=ident)):
+                    await asyncio.sleep(.2)
+            self.assertEqual(installed[0]['id'], fixture['id'])
+            await self.verify_playwright_connection(ident, fixture['popup_url'])
+            await self.tool('browser_extension_remove', endpoint_id=ident, extension_id=fixture['id'])
+            self.assertEqual(await self.tool('browser_extensions', endpoint_id=ident), [])
+
+    @asynccontextmanager
+    async def mcp_websockets(self):
+        from ipaddress import IPv4Interface
+        sys.path.insert(0, str(CONSOLE / 'mcp'))
+        import sse
+        import service
+
+        token = 'fixture-bearer-token-for-browser-access'
+        with (socket.socket() as listener, patch.object(sse, 'manager', self.manager),
+              patch.object(service, 'manager', self.manager)):
+            listener.bind(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+            app = sse.application(IPv4Interface('127.0.0.1/32'), port, token.encode())
+            proxy = uvicorn.Server(uvicorn.Config(app, lifespan='off', ws='websockets-sansio',
+                                                  log_level='error', timeout_graceful_shutdown=2))
+            task = asyncio.create_task(proxy.serve(sockets=[listener]))
+            try:
+                async with asyncio.timeout(10):
+                    while not proxy.started:
+                        await asyncio.sleep(.02)
+                yield f'ws://127.0.0.1:{port}', token
+            finally:
+                proxy.should_exit = True
+                await task
+
+    async def verify_playwright_connection(self, endpoint_id, popup_url):
+        async with self.mcp_websockets() as (base, token):
+            async with endpoint_access.chrome_client(self.manager, endpoint_id) as client:
+                path = await endpoint_access.browser_debug_path(client)
+            url = f'{base}/cdp/{endpoint_id}{path}'
+            async with async_playwright() as playwright:
+                with self.assertRaisesRegex(PlaywrightError, '403'):
+                    await playwright.chromium.connect_over_cdp(url)
+                browser = await playwright.chromium.connect_over_cdp(
+                    url, headers={'Authorization': 'Bearer ' + token})
+                try:
+                    remote = await browser.contexts[0].new_page()
+                    await remote.goto(popup_url)
+                    await expect(remote.get_by_text('Updated', exact=True)).to_be_visible()
+                    await remote.close()
+                finally:
+                    await browser.close()
+
+    async def test_chrome_viewport_follows_console_window(self):
+        item = await self.tool('container_create', name='Viewport fixture', kind='browser')
+        await self.tool('container_start', endpoint_id=item['id'])
+        page = self.page
+        await page.goto(self.base + f"/endpoints/{item['id']}/console/")
+        await expect(page.locator('#status')).to_have_text('接続済み', timeout=20000)
+        tab = (await self.tool('browser_tabs', endpoint_id=item['id']))[0]
+        async with endpoint_access.devtools(self.manager, item['id'], tab['id']) as browser:
+            await browser.call('Runtime.evaluate', {'expression': """
+                const button = document.createElement('button');
+                button.style.cssText = 'position:fixed;right:6px;bottom:6px';
+                button.textContent = 'Click';
+                button.onclick = () => { document.title = [innerWidth, innerHeight].join('×'); };
+                document.body.append(button);
+            """})
+        view = page.locator('#browser-view')
+        frame = page.locator('#page-frame')
+        for width, height in ((1600, 1050), (450, 700)):
+            await page.set_viewport_size({'width': width, 'height': height})
+            dimensions = await view.evaluate('view => [view.clientWidth, view.clientHeight]')
+            await page.wait_for_function(
+                '([w,h]) => { const img = document.querySelector("#page-frame"); '
+                'return img.width === w && img.height === h; }', arg=dimensions, timeout=5000)
+            await frame.click(position={'x': dimensions[0] - 20, 'y': dimensions[1] - 15})
+            await expect(page.get_by_role('tab', name='×'.join(map(str, dimensions)))).to_be_visible()
+
     async def test_web_chrome_ssh_dns_and_mcp(self):
         page = self.page
         segments = ['10.95.1.0/28', '10.95.2.0/28']
         topology = await self.tool('vm_topology_save', name='DNS lab', segments=segments)
         ident = topology['id']
-        linux = await self.connect_ui('Linux fixture', 'linux', ident, segments[0])
+        linux = await self.connect_ui('Linux fixture', 'linux')
         browser = await self.connect_ui('Chrome fixture', 'browser', ident, segments[1])
         lid, bid = linux['id'], browser['id']
         board = page.get_by_role('region', name='DNS lab', exact=True)
-        await expect(board.get_by_text('Linux fixture')).to_be_visible()
+        segment = board.get_by_role('region', name=segments[0], exact=True)
+        self.assertEqual(browser['segment'], segments[1])
+        await self.card('Linux fixture').get_by_text('Linux fixture', exact=True).drag_to(
+            segment.get_by_role('heading', name=segments[0]))
+        await expect(segment.get_by_text('Linux fixture')).to_be_visible()
+        linux = next(item for item in (await self.tool('vm_inventory'))['endpoints'] if item['id'] == lid)
         await board.get_by_role('button', name='DNS 設定').click()
         editor = page.get_by_role('dialog', name='DNS lab の DNS 設定')
         await editor.get_by_label('DNS を有効にする').check()
@@ -141,7 +947,9 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
         await self.tool('container_start', endpoint_id=lid)
         result = await self.tool('linux_exec', endpoint_id=lid, command='cat /root/web-terminal.txt')
         self.assertEqual(result['stdout'], 'terminal-through-ssh\n')
-        html = '<title>Linux DNS page</title><input autofocus oninput="document.title=this.value">'
+        html = ('<title>Linux DNS page</title><input autofocus oninput="document.title=this.value">'
+                '<script>if(document.cookie.includes("example=session") && localStorage.test==="local"'
+                ' && sessionStorage.test==="tab") document.title="Imported browser session";</script>')
         await self.tool('linux_exec', endpoint_id=lid, command=f"printf '%s' '{html}' >/tmp/index.html")
         await asyncio.to_thread(self.manager.docker, 'exec', '-d', self.manager.endpoint_name(lid),
                                 'python3', '-m', 'http.server', '8080', '--directory', '/tmp')
@@ -162,10 +970,62 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
         selected = next(tab for tab in tabs if tab['title'] == 'browser-through-dns')
         image = await self.tool('browser_screen', endpoint_id=bid, tab_id=selected['id'])
         self.assertTrue(image.startswith(b'\x89PNG\r\n\x1a\n'))
+        await page.get_by_role('button',name='セッションを取り込む').click()
+        imported = page.get_by_role('dialog',name='セッションを取り込む')
+        await expect(imported.get_by_label('取り込み先のオリジン')).to_have_value('http://app.endpoint.test:8080')
+        await imported.get_by_label('セッションデータ（JSON）').fill(json.dumps({
+            'cookies': [{'name': 'example', 'value': 'session'}],
+            'localStorage': {'test': 'local'},
+            'sessionStorage': {'test': 'tab'},
+        }))
+        await imported.get_by_role('button',name='取り込む',exact=True).click()
+        await expect(imported).not_to_be_visible()
+        await expect(page.get_by_text('取り込み完了', exact=True)).to_be_visible()
+        await page.get_by_role('button', name='開く', exact=True).click()
+        await expect(page.get_by_role('tab', name='Imported browser session')).to_be_visible()
         extra = await self.tool('browser_new_tab', endpoint_id=bid)
-        await self.tool('browser_navigate', endpoint_id=bid, tab_id=extra['id'],
-                        url='http://app.endpoint.test:8080/')
+        origin = 'http://app.endpoint.test:8080'
+        await self.tool('browser_navigate', endpoint_id=bid, tab_id=extra['id'], url=origin + '/')
+        await expect(page.get_by_role('tab', name='Linux DNS page')).to_be_visible()
+        self.assertEqual(await self.tool('browser_import_session', endpoint_id=bid, tab_id=extra['id'],
+                         origin=origin, data={'sessionStorage': {'test': 'tab'}}),
+                         {'cookies': 0, 'localStorage': 0, 'sessionStorage': 1})
         await self.tool('browser_close_tab', endpoint_id=bid, tab_id=extra['id'])
+
+    async def test_standalone_nat_and_compose_preserve_home(self):
+        item = await self.connect_ui('Standalone fixture', 'linux', internet=True)
+        ident = item['id']
+        self.assertTrue(item['internet_enabled'])
+        await self.tool('container_start', endpoint_id=ident)
+        connected = await self.tool('linux_exec', endpoint_id=ident,
+            command='printf kept >/root/existing.txt; ip route show default')
+        self.assertIn('default via ', connected['stdout'])
+        await self.tool('container_stop', endpoint_id=ident)
+        await self.page.get_by_role('button', name='更新').click()
+        await self.card('Standalone fixture').get_by_role('button', name='インターネット設定').click()
+        await self.page.get_by_label('インターネット接続を有効にする（個別NAT）').uncheck()
+        await self.page.get_by_role('button',name='保存',exact=True).click()
+        await expect(self.card('Standalone fixture').get_by_text('外部接続なし',exact=False)).to_be_visible()
+        # Starting after the toggle keeps the same container and changes its network.
+        await self.tool('container_start', endpoint_id=ident)
+        disconnected = await self.tool('linux_exec', endpoint_id=ident, command='ip route show default; cat /root/existing.txt')
+        self.assertEqual(disconnected['stdout'], 'kept')
+        await self.tool('container_stop', endpoint_id=ident)
+        files = await self.tool('container_prepare_project', endpoint_id=ident)
+        with Path(files['dockerfile']).open('a') as file:
+            file.write('RUN printf compiled >/opt/e2e-dockerfile\n')
+        with Path(files['compose']).open('a') as file:
+            file.write('    environment:\n      E2E_COMPOSE: configured\n')
+        await self.card('Standalone fixture').get_by_role('button', name='Compose / Dockerfile').click()
+        await self.page.get_by_role('button',name='ビルドして適用').click()
+        await expect(self.page.get_by_role('dialog')).not_to_be_visible(timeout=60000)
+        await self.tool('container_start', endpoint_id=ident)
+        result = await self.tool('linux_exec', endpoint_id=ident,
+                                 command='cat /opt/e2e-dockerfile /root/existing.txt')
+        self.assertEqual(result['stdout'], 'compiledkept')
+        compose_env = await asyncio.to_thread(self.manager.docker, 'exec', self.manager.endpoint_name(ident),
+                                              'printenv', 'E2E_COMPOSE')
+        self.assertEqual(compose_env.strip(), 'configured')
 
     @unittest.skipUnless(os.getenv('WINDOWS_E2E_ISO') and os.getenv('WINDOWS_E2E_WINHTTP'),
                          'set WINDOWS_E2E_ISO and WINDOWS_E2E_WINHTTP for the Windows PE fixture')

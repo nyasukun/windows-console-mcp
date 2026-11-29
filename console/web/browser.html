@@ -4,22 +4,68 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Chrome · Windows Console</title>
+  <link rel="stylesheet" href="/ui/startup_logs.css">
   <link rel="stylesheet" href="/ui/endpoint.css">
   <script type="module" src="/ui/browser.js"></script>
+  <link rel="stylesheet" href="/ui/agent_guide.css">
+  <link rel="stylesheet" href="/ui/session_controls.css">
+  <script type="module" src="/ui/session_controls.js"></script>
 </head>
 <body>
-  <header class="session-header"><strong>Chrome</strong><span id="status" role="status">接続中</span><a href="/vms/">VM・コンテナ管理</a></header>
+  <header class="session-header"><strong data-session-name>Chrome</strong><span id="status" role="status">接続中</span><div data-session-controls role="group" aria-label="共通のコンソール操作"></div></header>
   <div class="tabs-bar">
     <div id="tabs" role="tablist" aria-label="Chrome のタブ"></div>
     <button type="button" id="new-tab" aria-label="新しいタブ">＋</button>
   </div>
   <form id="address-form">
+    <div class="navigation-buttons" role="group" aria-label="ページ移動">
+      <button type="button" data-navigation="back" aria-label="戻る" title="戻る" disabled>←</button>
+      <button type="button" data-navigation="forward" aria-label="進む" title="進む" disabled>→</button>
+      <button type="button" data-navigation="reload" aria-label="再読み込み" title="再読み込み" disabled>↻</button>
+    </div>
     <input id="address" aria-label="アドレス" type="text" autocomplete="off" spellcheck="false" placeholder="http://app.example.test">
     <button type="submit">開く</button>
+    <button type="button" id="copy-selection">選択テキストをコピー</button>
+    <button type="button" id="extensions">拡張機能</button>
+    <button type="button" id="session-import">セッションを取り込む</button>
+    <div id="media-controls"></div>
+    <span id="import-result" role="status" hidden></span>
   </form>
   <main id="browser-view" role="tabpanel" aria-label="Chrome の画面">
-    <img id="page-frame" alt="リモート Chrome の画面" draggable="false" hidden>
-    <textarea id="page-input" tabindex="-1" aria-label="リモート Chrome へのキーボード入力"></textarea>
+    <div id="startup-log" class="startup-log-panel" hidden></div>
+    <canvas id="page-frame" role="img" aria-label="リモート Chrome の画面" hidden></canvas>
+    <textarea id="page-input" class="remote-input" tabindex="-1" rows="1" wrap="off" autocomplete="off" autocapitalize="off"
+      spellcheck="false" aria-label="リモート Chrome へのキーボード入力"></textarea>
   </main>
+  <dialog id="import-dialog" aria-labelledby="import-heading">
+    <form id="import-form">
+      <h2 id="import-heading">セッションを取り込む</h2>
+      <p>対象タブのオリジンにCookie、localStorage、sessionStorageを取り込みます。</p>
+      <label>取り込み先のオリジン <input id="import-origin" type="url" readonly></label>
+      <label>セッションデータ（JSON）
+        <textarea id="import-data" required rows="9" autocomplete="off" spellcheck="false"
+          placeholder='{"cookies":[{"name":"app","value":"..."}],"localStorage":{},"sessionStorage":{}}'></textarea>
+      </label>
+      <p id="import-error" role="alert" hidden></p>
+      <footer><button type="button" id="import-cancel">閉じる</button><button id="import-submit">取り込む</button></footer>
+    </form>
+  </dialog>
+  <dialog id="extensions-dialog" aria-labelledby="extensions-heading">
+    <form id="extension-install">
+      <h2 id="extensions-heading">拡張機能</h2>
+      <button type="button" id="extension-manager">管理ページを開く</button>
+      <ul id="extension-list"></ul>
+      <label>拡張機能のZIP <input id="extension-zip" type="file" accept=".zip,application/zip" required></label>
+      <p id="extension-status" role="status" hidden></p>
+      <footer><button type="button" id="extension-close">閉じる</button><button id="extension-submit">インストール</button></footer>
+    </form>
+  </dialog>
+  <dialog id="copy-dialog" aria-labelledby="copy-heading">
+    <form method="dialog">
+      <h2 id="copy-heading">選択したテキスト</h2>
+      <textarea id="copy-text" aria-label="選択したテキスト" rows="6" readonly></textarea>
+      <footer><button>閉じる</button></footer>
+    </form>
+  </dialog>
 </body>
 </html>

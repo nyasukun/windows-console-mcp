@@ -1,14 +1,15 @@
-import {socket} from './endpoint.js';
+import {base, socket} from './endpoint.js';
+import {startupLogs} from './startup_logs.js';
 
 const element = document.querySelector('#terminal');
 const status = document.querySelector('#status');
-const reconnect = document.querySelector('#reconnect');
 const terminal = new Terminal({cursorBlink: true, fontSize: 15, scrollback: 5000,
   theme: {background: '#0c111a', foreground: '#e6edf6', cursor: '#a9caff'}});
 const fit = new FitAddon.FitAddon();
 terminal.loadAddon(fit);
 terminal.open(element);
-let connection;
+const startup = startupLogs(document.querySelector('#startup-log'), base + '/logs');
+let connection, retry;
 
 function sendSize() {
   if (connection?.readyState === WebSocket.OPEN) {
@@ -25,16 +26,29 @@ terminal.onData(text => {
 });
 
 function connect() {
+  clearTimeout(retry);
+  let connected = false;
   const ws = connection = socket('/terminal');
-  reconnect.hidden = true;
   status.textContent = '接続中';
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => { status.textContent = 'SSH 接続済み'; fit.fit(); sendSize(); terminal.focus(); };
+  ws.onopen = () => {
+    connected = true;
+    startup.hide();
+    status.textContent = 'SSH 接続済み';
+    fit.fit();
+    sendSize();
+    terminal.focus();
+  };
   ws.onmessage = event => terminal.write(new Uint8Array(event.data));
   ws.onclose = () => {
-    status.textContent = 'SSH 接続が切れました';
-    reconnect.hidden = false;
+    if (connected) {
+      status.textContent = 'SSH 接続が切れました';
+      return;
+    }
+    startup.show();
+    status.textContent = 'SSHへの接続を待っています…';
+    retry = setTimeout(connect, 1500);
   };
 }
-reconnect.onclick = connect;
+startup.show();
 connect();

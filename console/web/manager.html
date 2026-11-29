@@ -4,7 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>VM 管理 · Windows Console</title>
+  <link rel="stylesheet" href="/ui/startup_logs.css">
   <link rel="stylesheet" href="/ui/manager.css">
+  <link rel="stylesheet" href="/ui/agent_guide.css">
   <link rel="stylesheet" href="/ui/topology.css">
   <script type="module" src="/ui/manager.js"></script>
 </head>
@@ -31,7 +33,7 @@
       </section>
       <section class="panel management-section" aria-labelledby="endpoint-heading">
         <div class="section-heading">
-          <h2 id="endpoint-heading">Chrome と Linux コンテナ</h2>
+          <h2 id="endpoint-heading">コンテナ</h2>
           <button type="button" id="new-endpoint">＋ コンテナを作成</button>
         </div>
         <div id="endpoints"></div>
@@ -42,6 +44,10 @@
           <button type="button" id="new-topology">＋ トポロジーを追加</button>
         </div>
         <div id="topologies"></div>
+      </section>
+      <section class="panel management-section" id="system-section" aria-labelledby="system-heading" hidden>
+        <div class="section-heading"><h2 id="system-heading">管理用サービス</h2></div>
+        <div id="system-services" class="system-services"></div>
       </section>
       <section class="panel management-section" aria-labelledby="template-heading">
         <div class="section-heading">
@@ -67,103 +73,11 @@
       <footer><button type="button" id="cancel">キャンセル</button><button type="submit" class="primary" id="submit">保存</button></footer>
     </form>
   </dialog>
-  <dialog id="agent-guide" aria-labelledby="agent-guide-title">
-    <div class="guide-heading">
-      <h2 id="agent-guide-title">AIエージェントで操作</h2>
-      <form method="dialog"><button type="submit">閉じる</button></form>
-    </div>
-    <p id="agent-target" class="meta"></p>
-    <section id="iso-acquisition" hidden>
-      <h3>Windows ISO を入手する</h3>
-      <p>使うエディションと言語を決め、Microsoftの配布ページで x64 の ISO をダウンロードします。手元に保存したら、VM管理の「ISO を登録」でアップロードできます。</p>
-      <p>
-        <a id="windows-iso-source" href="https://www.microsoft.com/ja-jp/software-download/windows11" target="_blank" rel="noopener noreferrer">Windows 11 x64 ISO</a>
-        · <a id="windows-eval-source" href="https://www.microsoft.com/ja-jp/evalcenter/evaluate-windows-11-enterprise" target="_blank" rel="noopener noreferrer">Windows 11 Enterprise 評価版</a>
-      </p>
-    </section>
-    <section>
-      <h3>AIエージェントへの指示</h3>
-      <pre id="prompt-setup"></pre>
-      <button id="copy-setup" type="button" data-copy="prompt-setup"></button>
-      <div id="agent-operate">
-        <pre id="prompt-operate"></pre>
-        <button type="button" data-copy="prompt-operate">画面確認の指示をコピー</button>
-      </div>
-    </section>
-    <section>
-      <h3>MCPを接続する</h3>
-      <details id="sse-guide" open>
-        <summary>SSE 接続</summary>
-        <p id="sse-status" aria-live="polite">接続先を確認しています。</p>
-        <div id="sse-details" hidden>
-          <p>接続先 URL</p>
-          <pre id="sse-url"></pre>
-          <button type="button" data-copy="sse-url">SSE URLをコピー</button>
-          <button id="sse-reveal" type="button">トークンを表示</button>
-          <div id="sse-token-panel" hidden>
-            <p>Bearerトークン</p>
-            <pre id="sse-token"></pre>
-            <button type="button" data-copy="sse-token">トークンをコピー</button>
-          </div>
-          <p>MCPクライアントで SSE を選択し、上の URL と <code>Authorization: Bearer &lt;トークン&gt;</code> を設定します。クライアント側でサーバー証明書を信頼してください。</p>
-          <details>
-            <summary>OpenCode の SSE 設定</summary>
-            <p>SSEに対応するOpenCodeで、クライアントの環境変数 <code>WINDOWS_CONSOLE_MCP_TOKEN</code> にトークンを設定します。</p>
-            <pre id="sse-opencode"></pre>
-            <button type="button" data-copy="sse-opencode">OpenCodeのSSE設定をコピー</button>
-          </details>
-        </div>
-      </details>
-      <details>
-        <summary>OpenCode</summary>
-        <p>VMホストのリポジトリ直下で OpenCode を開きます。同梱の <code>opencode.json</code> が接続を登録します。<code>opencode mcp list</code> で <code>windows-console</code> が接続済みか確認してください。</p>
-        <p>設定を手動で追加する場合は、既存のプロジェクト設定に次の内容を統合します。</p>
-        <pre id="mcp-opencode">{
-  "mcp": {
-    "servers": {
-      "windows-console": {
-        "type": "local",
-        "command": ["bash", "-c", "repo=$(git rev-parse --show-toplevel) && exec \"$repo/console/mcp/start.sh\""]
-      }
-    }
-  }
-}</pre>
-        <button type="button" data-copy="mcp-opencode">OpenCodeの設定をコピー</button>
-        <p>別端末からは次の SSH 設定を使い、<code>vm-host</code> を SSH の接続先に置き換えます。VMホストに <code>~/.local/bin/windows-console-mcp</code> の起動リンクが必要です。</p>
-        <pre id="mcp-opencode-ssh">{
-  "mcp": {
-    "servers": {
-      "windows-console": {
-        "type": "local",
-        "command": ["ssh", "-T", "-o", "BatchMode=yes", "vm-host", ".local/bin/windows-console-mcp"]
-      }
-    }
-  }
-}</pre>
-        <button type="button" data-copy="mcp-opencode-ssh">OpenCodeのSSH設定をコピー</button>
-      </details>
-      <p>Codex CLIをVMホストで使う場合は、リポジトリ直下で実行します。</p>
-      <pre id="mcp-local">codex mcp add windows-console -- "$(pwd)/console/mcp/start.sh"</pre>
-      <button type="button" data-copy="mcp-local">ローカル接続コマンドをコピー</button>
-      <p>別端末から接続する場合は、SSHのホスト名を置き換えてください。ホスト側には <code>~/.local/bin/windows-console-mcp</code> の起動リンクが必要です。</p>
-      <pre id="mcp-ssh">codex mcp add windows-console -- ssh -T -o BatchMode=yes vm-host .local/bin/windows-console-mcp</pre>
-      <button type="button" data-copy="mcp-ssh">SSH接続コマンドをコピー</button>
-      <details>
-        <summary>その他のstdio対応MCPクライアント</summary>
-        <p>クライアントのMCP設定に追加し、起動スクリプトをホスト上の絶対パスに置き換えます。</p>
-        <pre id="mcp-json">{
-  "mcpServers": {
-    "windows-console": {
-      "command": "/path/to/windows/console/mcp/start.sh",
-      "args": []
-    }
-  }
-}</pre>
-        <button type="button" data-copy="mcp-json">stdio設定の例をコピー</button>
-      </details>
-      <p>接続を追加したら、エージェントで <code>vm_inventory</code> を呼び出せることを確認します。</p>
-    </section>
-    <p id="copy-feedback" role="status"></p>
+  <dialog id="startup-dialog" aria-labelledby="startup-heading">
+    <h2 id="startup-heading">コンテナの起動ログ</h2>
+    <p id="startup-status" role="status"></p>
+    <div id="startup-output"></div>
+    <footer><button id="startup-close" type="button">閉じる</button></footer>
   </dialog>
 </body>
 </html>

@@ -9,6 +9,10 @@ h3, h4 { margin: 0; font-size: inherit }
 .graph-node .meta { font-size: .78rem }
 .router-node { position: relative; margin-left: 0 }
 .dns-node { margin: 8px 0 0 24px }
+.system-node { border-style: dashed }
+.system-services { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 10px; padding: 12px 18px }
+.device-drag-source { cursor: grab }
+.device-drag-source:active { cursor: grabbing }
 .dns-records, .dns-rows { display: grid; gap: .6rem }
 .dns-records > button { justify-self: start }
 .dns-record { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem }

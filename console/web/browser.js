@@ -1,11 +1,37 @@
-import {api, socket} from './endpoint.js';
+import {api, base, socket} from './endpoint.js';
+import {installMedia} from './device_media.js';
+import {frameSurface} from './frame_surface.js';
+import {startupLogs} from './startup_logs.js';
+import {bindTextInput} from './text_input.js';
 
 const tabs = document.querySelector('#tabs');
 const status = document.querySelector('#status');
 const address = document.querySelector('#address');
+const navigationButtons = document.querySelectorAll('[data-navigation]');
+const view = document.querySelector('#browser-view');
 const frame = document.querySelector('#page-frame');
+const startup = startupLogs(document.querySelector('#startup-log'), base + '/logs');
+const surface = frameSurface(frame, startup.hide);
 const input = document.querySelector('#page-input');
-let active, connection, frameURL, tabSignature, moving, moveFrame;
+const importer = document.querySelector('#import-dialog');
+const importForm = document.querySelector('#import-form');
+const importData = document.querySelector('#import-data');
+const importOrigin = document.querySelector('#import-origin');
+const importError = document.querySelector('#import-error');
+const importSubmit = document.querySelector('#import-submit');
+const importResult = document.querySelector('#import-result');
+let active, connection, tabSignature, moving, moveFrame;
+let lastPointer;
+let importTab;
+let resizeTimer, lastViewport;
+let historyControls = {}, navigationPending = false, historyRequest = 0;
+const textInput = bindTextInput(input, sendText, keyboardInput);
+const stopMediaInputs = installMedia(document.querySelector('#media-controls'), {guestTab() {
+  if (!active || connection?.readyState !== WebSocket.OPEN || !/^https?:\/\//i.test(address.value)) {
+    throw Error('対象のサイトをChromeタブで開いてください');
+  }
+  return {tab_id: active, site_origin: new URL(address.value).origin};
+}});
 
 function note(message) {
   status.textContent = message;
@@ -17,37 +43,66 @@ function send(event) {
   }
 }
 
+function viewport() {
+  return {width: Math.min(view.clientWidth, 3840), height: Math.min(view.clientHeight, 2160)};
+}
+
+function syncViewport() {
+  if (connection?.readyState !== WebSocket.OPEN) return;
+  const {width, height} = viewport();
+  const size = width + 'x' + height;
+  if (!width || !height || size === lastViewport) return;
+  connection.send(JSON.stringify({type: 'resize', width, height}));
+  lastViewport = size;
+}
+
+new ResizeObserver(() => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(syncViewport, 100);
+}).observe(view);
+
 function selectTab(id) {
   if (id === active && connection?.readyState <= WebSocket.OPEN) return;
+  stopMediaInputs();
+  textInput.cancel();
   active = id;
+  historyControls = {};
+  paintNavigation();
+  void refreshNavigation();
   if (moveFrame) cancelAnimationFrame(moveFrame);
   moveFrame = 0;
+  moving = undefined;
+  lastPointer = undefined;
   connection?.close();
   connection = undefined;
-  frame.hidden = true;
-  frame.removeAttribute('src');
-  if (frameURL) URL.revokeObjectURL(frameURL);
-  frameURL = undefined;
+  lastViewport = undefined;
+  surface.reset();
   if (!id) {
     note('タブなし');
     return;
   }
   note('接続中');
-  const ws = connection = socket('/browser/display/' + id);
+  const dimensions = viewport();
+  const query = dimensions.width && dimensions.height ? '?' + new URLSearchParams(dimensions) : '';
+  if (query) lastViewport = dimensions.width + 'x' + dimensions.height;
+  const ws = connection = socket('/browser/display/' + id + query);
+  ws.onopen = () => { if (ws === connection) syncViewport(); };
   ws.onmessage = event => {
     if (ws !== connection) return;
     if (typeof event.data === 'string') {
-      note(JSON.parse(event.data).error);
+      const message = JSON.parse(event.data);
+      if (message.permission === undefined) note(message.error);
       return;
     }
-    const previous = frameURL;
-    frameURL = URL.createObjectURL(event.data);
-    frame.src = frameURL;
-    frame.hidden = false;
-    if (previous) URL.revokeObjectURL(previous);
-    note('接続済み');
+    surface.push(event.data);
+    if (status.textContent === '接続中') note('接続済み');
   };
-  ws.onclose = () => { if (ws === connection) note('切断されました。タブを選び直してください。'); };
+  ws.onclose = () => {
+    if (ws === connection) {
+      startup.show();
+      note('Chromeへの接続を待っています…');
+    }
+  };
 }
 
 function tabButton(item) {
@@ -81,7 +136,10 @@ async function refreshTabs() {
     if (!current) {
       current = items[0];
       selectTab(current?.id);
+    } else if (connection?.readyState === WebSocket.CLOSED) {
+      selectTab(current.id);
     }
+    if (!items.length) startup.hide();
     if (document.activeElement !== address) address.value = current?.url || '';
     const signature = JSON.stringify([active, items]);
     if (signature !== tabSignature) {
@@ -89,8 +147,44 @@ async function refreshTabs() {
       tabSignature = signature;
     }
   } catch (error) {
+    if (frame.hidden || connection?.readyState !== WebSocket.OPEN) startup.show();
     note(error.message);
   }
+}
+
+function paintNavigation() {
+  for (const button of navigationButtons) {
+    const action = button.dataset.navigation;
+    button.disabled = !active || navigationPending || (action !== 'reload' && !historyControls[action]);
+  }
+}
+
+async function refreshNavigation() {
+  if (!active) return;
+  const id = active;
+  const request = ++historyRequest;
+  const controls = await api('/browser/tabs/' + id + '/history').catch(() => ({}));
+  if (id !== active || request !== historyRequest) return;
+  historyControls = controls;
+  paintNavigation();
+}
+
+for (const button of navigationButtons) {
+  button.onclick = async () => {
+    if (!active || navigationPending) return;
+    navigationPending = true;
+    paintNavigation();
+    try {
+      await api('/browser/tabs/' + active + '/history', 'POST', {action: button.dataset.navigation});
+      await refreshTabs();
+      await refreshNavigation();
+    } catch (error) {
+      note(error.message);
+    } finally {
+      navigationPending = false;
+      paintNavigation();
+    }
+  };
 }
 
 document.querySelector('#new-tab').onclick = async () => {
@@ -116,33 +210,198 @@ document.querySelector('#address-form').onsubmit = async event => {
   } catch (error) { note(error.message); }
 };
 
+const copyDialog = document.querySelector('#copy-dialog');
+const copyText = document.querySelector('#copy-text');
+async function copySelection() {
+  if (!active) return;
+  const selection = api('/browser/tabs/' + active + '/selection').then(({text}) => text);
+  try {
+    if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+      try {
+        await navigator.clipboard.write([new ClipboardItem({'text/plain': selection.then(text => {
+          if (!text) throw Error('テキストを選択してください');
+          return new Blob([text], {type: 'text/plain'});
+        })})]);
+        note('選択テキストをコピーしました');
+        return;
+      } catch { /* Show the selection for manual copy when clipboard access is blocked. */ }
+    }
+    const text = await selection;
+    if (!text) {
+      note('テキストを選択してください');
+      return;
+    }
+    copyText.value = text;
+    copyDialog.showModal();
+    copyText.select();
+  } catch (error) { note(error.message); }
+}
+document.querySelector('#copy-selection').onclick = copySelection;
+copyDialog.onclose = () => { copyText.value = ''; };
+
+const extensionDialog = document.querySelector('#extensions-dialog');
+const extensionList = document.querySelector('#extension-list');
+const extensionZip = document.querySelector('#extension-zip');
+const extensionStatus = document.querySelector('#extension-status');
+const extensionSubmit = document.querySelector('#extension-submit');
+function extensionNote(message) {
+  extensionStatus.textContent = message;
+  extensionStatus.hidden = !message;
+}
+async function refreshExtensions() {
+  const entries = await api('/browser/extensions');
+  extensionList.replaceChildren(...entries.map(entry => {
+    const row = document.createElement('li');
+    const name = document.createElement('strong');
+    name.textContent = entry.name;
+    row.append(name, ' ' + entry.version + (entry.enabled ? '' : ' · 無効'));
+    if (entry.popup_url) {
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.textContent = '拡張機能を開く';
+      open.onclick = () => openExtensionPage(entry.popup_url);
+      row.append(' ', open);
+    }
+    return row;
+  }));
+}
+document.querySelector('#extensions').onclick = async () => {
+  extensionDialog.showModal();
+  extensionNote('');
+  try { await refreshExtensions(); }
+  catch (error) { extensionNote(error.message); }
+};
+document.querySelector('#extension-close').onclick = () => extensionDialog.close();
+async function openExtensionPage(url) {
+  try {
+    const item = await api('/browser/tabs', 'POST', {url});
+    extensionDialog.close();
+    selectTab(item.id);
+    await refreshTabs();
+  } catch (error) { extensionNote(error.message); }
+}
+document.querySelector('#extension-manager').onclick = () => openExtensionPage('chrome://extensions/');
+document.querySelector('#extension-install').onsubmit = async event => {
+  event.preventDefault();
+  const file = extensionZip.files[0];
+  if (!file || extensionSubmit.disabled) return;
+  extensionSubmit.disabled = true;
+  try {
+    const response = await fetch(base + '/browser/extensions', {
+      method: 'POST', headers: {'Content-Type': 'application/zip'}, body: file
+    });
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error);
+    extensionZip.value = '';
+    await refreshExtensions();
+    extensionNote('インストールしました');
+  } catch (error) { extensionNote(error.message); }
+  finally { extensionSubmit.disabled = false; }
+};
+
+document.querySelector('#session-import').onclick = async () => {
+  if (!active) {
+    note('先に取り込み先のページを開いてください');
+    return;
+  }
+  try {
+    const tabId = active;
+    const items = await api('/browser/tabs');
+    const current = items.find(item => item.id === tabId);
+    const url = new URL(current?.url);
+    if (!['https:', 'http:'].includes(url.protocol)) throw Error();
+    importOrigin.value = url.origin;
+    importTab = tabId;
+    importError.hidden = true;
+    importResult.hidden = true;
+    importer.showModal();
+    importData.focus();
+  } catch {
+    note('先に取り込み先のHTTP(S)ページを開いてください');
+  }
+};
+
+importForm.onsubmit = async event => {
+  event.preventDefault();
+  if (importSubmit.disabled) return;
+  importSubmit.disabled = true;
+  importError.hidden = true;
+  try {
+    let data;
+    try { data = JSON.parse(importData.value); }
+    catch { throw Error('セッションデータをJSONで入力してください'); }
+    await api('/browser/tabs/' + importTab + '/session', 'POST', {origin: importOrigin.value, data});
+    importer.close();
+    importResult.textContent = '取り込み完了';
+    importResult.hidden = false;
+  } catch (error) {
+    importError.textContent = error.message;
+    importError.hidden = false;
+  } finally {
+    importSubmit.disabled = false;
+  }
+};
+document.querySelector('#import-cancel').onclick = () => importer.close();
+importer.onclose = () => { importData.value = ''; };
+
 const modifiers = event => Number(event.altKey) + 2 * event.ctrlKey + 4 * event.metaKey + 8 * event.shiftKey;
+const buttonMask = {left: 1, right: 2, middle: 4};
 function pointer(event, type) {
   const rect = frame.getBoundingClientRect();
-  if (!rect.width || !frame.naturalWidth) return;
-  return {type, x: (event.clientX - rect.left) * frame.naturalWidth / rect.width,
-    y: (event.clientY - rect.top) * frame.naturalHeight / rect.height,
-    button: ['left', 'middle', 'right'][event.button] || 'none', buttons: event.buttons & 7,
+  if (!rect.width || frame.hidden) return;
+  const button = type === 'mouseMoved'
+    ? (event.buttons & 1 ? 'left' : event.buttons & 2 ? 'right' : event.buttons & 4 ? 'middle' : 'none')
+    : (['left', 'middle', 'right'][event.button] || 'none');
+  return {type, x: (event.clientX - rect.left) * frame.width / rect.width,
+    y: (event.clientY - rect.top) * frame.height / rect.height,
+    button, buttons: event.buttons & 7,
     modifiers: modifiers(event), clickCount: Math.min(3, event.detail || 1)};
 }
 
 frame.onpointermove = event => {
   moving = pointer(event, 'mouseMoved');
-  if (!moveFrame) moveFrame = requestAnimationFrame(() => {
-    moveFrame = 0;
-    if (moving) send(moving);
-  });
+  if (!moveFrame) moveFrame = requestAnimationFrame(flushPointerMove);
 };
-frame.onpointerdown = event => {
+function flushPointerMove() {
+  if (moveFrame) cancelAnimationFrame(moveFrame);
+  moveFrame = 0;
+  if (moving) {
+    send(moving);
+    lastPointer = moving;
+  }
+  moving = undefined;
+}
+function pressPointer(event) {
   event.preventDefault();
-  frame.setPointerCapture(event.pointerId);
-  input.focus({preventScroll: true});
+  flushPointerMove();
+  textInput.focus(view, event);
   const data = pointer(event, 'mousePressed');
-  if (data) send(data);
+  if (data) {
+    send(data);
+    lastPointer = data;
+  }
+}
+function releasePointer(event) {
+  flushPointerMove();
+  const data = pointer(event, 'mouseReleased');
+  if (!data) return;
+  const held = buttonMask[data.button];
+  // A coalesced move can be skipped before mouseup. Finish the drag at its release point.
+  if ((lastPointer?.buttons & held) && (lastPointer.x !== data.x || lastPointer.y !== data.y)) {
+    send({...data, type: 'mouseMoved', buttons: data.buttons | held});
+  }
+  send(data);
+  lastPointer = data;
+}
+// MouseEvent.detail carries the click count. PointerEvent.detail is zero.
+frame.onmousedown = pressPointer;
+frame.onmouseup = releasePointer;
+frame.onpointerdown = event => {
+  frame.setPointerCapture(event.pointerId);
+  if (event.pointerType !== 'mouse') pressPointer(event);
 };
 frame.onpointerup = event => {
-  const data = pointer(event, 'mouseReleased');
-  if (data) send(data);
+  if (event.pointerType !== 'mouse') releasePointer(event);
 };
 frame.oncontextmenu = event => event.preventDefault();
 frame.onwheel = event => {
@@ -156,30 +415,25 @@ frame.onwheel = event => {
 
 const physical = event => event.key.length !== 1 || event.ctrlKey || event.altKey || event.metaKey;
 function key(event, type) {
-  if (event.isComposing || !physical(event) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v')) return;
+  if (!physical(event) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v')) return;
   event.preventDefault();
   send({type, key: event.key, code: event.code, keyCode: event.keyCode, modifiers: modifiers(event)});
 }
-input.onkeydown = event => key(event, 'rawKeyDown');
-input.onkeyup = event => key(event, 'keyUp');
-input.onbeforeinput = event => {
-  if (!event.isComposing && event.data && event.inputType === 'insertText') {
+function keyboardInput(event, type) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c') {
     event.preventDefault();
-    send({type: 'text', text: event.data});
+    if (type === 'rawKeyDown' && !event.repeat) copySelection();
+    return;
   }
-};
-input.oncompositionend = event => {
-  if (event.data) send({type: 'text', text: event.data});
-  input.value = '';
-};
-input.onpaste = event => {
-  event.preventDefault();
-  const text = event.clipboardData.getData('text/plain');
-  for (let index = 0; index < text.length; index += 4000) send({type: 'text', text: text.slice(index, index + 4000)});
-};
-
+  key(event, type);
+}
+function sendText(text) {
+  for (const chunk of text.match(/[\s\S]{1,2000}/gu) || []) send({type: 'text', text: chunk});
+}
 async function pollTabs() {
   await refreshTabs();
+  await refreshNavigation();
   setTimeout(pollTabs, 1800);
 }
+startup.show();
 pollTabs();

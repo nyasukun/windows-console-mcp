@@ -22,6 +22,10 @@ from control_config import CONTROL, LEGACY_CONTROL, KEYS, ROOT, SERVICE_STATE, S
 from setup_media import build_setup_iso
 from vm_manager import VMManager
 import endpoint_access
+import android_access
+import endpoint_media
+import browser_extensions as browser_extensions_api
+from sse_connection import wss_base
 
 VM = os.environ.get('WINDOWS_CONSOLE_VM', 'windows11-vm-clean')
 UNIT = 'windows-html-console.service'
@@ -637,7 +641,7 @@ manager = VMManager()
 
 @export_tool
 async def vm_inventory() -> dict:
-    """List Windows VMs, Chrome/Linux containers, templates, installation ISO IDs and network topologies."""
+    """List Windows VMs, Chrome/Linux/Android containers, templates, installation ISO IDs and network topologies."""
     return await asyncio.to_thread(manager.overview)
 
 @export_tool
@@ -728,35 +732,115 @@ async def vm_topology_power(topology_id: str, running: bool) -> dict:
 
 
 @export_tool
-async def container_create(name: str, kind: Literal['browser', 'linux'],
-                           topology_id: str | None = None, segment: str | None = None) -> dict:
-    """Create a Chrome or Linux container entry, optionally connected to a topology CIDR."""
-    return await asyncio.to_thread(manager.create_endpoint, name, kind, topology_id, segment)
+async def container_create(name: str, kind: Literal['browser', 'linux', 'android'],
+                           topology_id: str | None = None, segment: str | None = None,
+                           internet_enabled: bool = False) -> dict:
+    """Create a Chrome, Linux or Android container entry, optionally connected to a topology CIDR."""
+    return await asyncio.to_thread(manager.create_endpoint, name, kind, topology_id, segment, internet_enabled)
+
+
+@export_tool
+async def container_set_internet(endpoint_id: str, enabled: bool) -> dict:
+    """Allow or disable individual NAT on a stopped container without a topology."""
+    return await asyncio.to_thread(manager.set_endpoint_internet, endpoint_id, enabled)
+
+
+@export_tool
+async def container_prepare_project(endpoint_id: str) -> dict:
+    """Create editable compose.yaml and Dockerfile on the VM host and return their paths."""
+    return await asyncio.to_thread(manager.prepare_endpoint_project, endpoint_id)
+
+
+@export_tool
+async def container_apply_project(endpoint_id: str) -> dict:
+    """Rebuild a stopped endpoint from its Compose project. Persistent home/profile data is kept."""
+    return await asyncio.to_thread(manager.apply_endpoint_project, endpoint_id)
 
 
 @export_tool
 async def container_set_network(endpoint_id: str, topology_id: str | None = None,
                                 segment: str | None = None) -> dict:
-    """Move a stopped Chrome or Linux container to a segment, or disconnect it."""
+    """Move a stopped Chrome, Linux or Android container to a segment, or disconnect it."""
     return await asyncio.to_thread(manager.set_endpoint_network, endpoint_id, topology_id, segment)
 
 
 @export_tool
 async def container_start(endpoint_id: str) -> dict:
-    """Start a Chrome or Linux container by its ID from vm_inventory."""
+    """Start an Android, Chrome or Linux container by its ID from vm_inventory."""
     return await asyncio.to_thread(manager.start_endpoint, endpoint_id)
 
 
 @export_tool
 async def container_stop(endpoint_id: str) -> dict:
-    """Stop a Chrome or Linux container while retaining its data."""
+    """Stop a container while retaining its data."""
     return await asyncio.to_thread(manager.stop_endpoint, endpoint_id)
 
 
 @export_tool
+async def vm_logs(vm_id: str, lines: int = 80) -> str:
+    """Read recent Windows VM startup and runtime logs, even while its display is unavailable."""
+    return await asyncio.to_thread(manager.session_logs, 'vms', vm_id, lines)
+
+
+@export_tool
+async def container_logs(endpoint_id: str, lines: int = 80) -> str:
+    """Read recent startup and runtime logs for Chrome, Linux or Android, even before the console connects."""
+    return await asyncio.to_thread(manager.session_logs, 'endpoints', endpoint_id, lines)
+
+
+@export_tool
 async def container_delete(endpoint_id: str) -> dict:
-    """Permanently delete a stopped Chrome or Linux container and its data."""
+    """Permanently delete a stopped container and its data."""
     return await asyncio.to_thread(manager.delete_endpoint, endpoint_id)
+
+
+@export_tool
+async def android_screen(endpoint_id: str) -> Image:
+    """Capture the Android guest display as a PNG."""
+    async with android_access.connect(manager, endpoint_id) as device:
+        screenshot = await device.screenshot()
+        return Image(data=screenshot.image, format='png')
+
+
+@export_tool
+async def android_input(endpoint_id: str, event: dict) -> dict:
+    """Send an Android key, tap at native screenshot coordinates, or insert UTF-8 text in the focused field."""
+    async with android_access.connect(manager, endpoint_id) as device:
+        if set(event) == {'x', 'y'}:
+            await device.event(dict(event, pressed=True), touch_id=9)
+            await device.event(dict(event, pressed=False), touch_id=9)
+        elif set(event) in ({'key'}, {'text'}):
+            await device.event(event)
+        else:
+            raise ValueError('キー、タップ座標、テキストのいずれかを指定してください')
+    return {'sent': True}
+
+
+@export_tool
+async def android_swipe(endpoint_id: str, start_x: int, start_y: int,
+                        end_x: int, end_y: int, duration_ms: int = 300) -> dict:
+    """Swipe between two Android screen coordinates in 50 to 2000 milliseconds."""
+    if not 50 <= duration_ms <= 2000 or any(not 0 <= coord <= 4096 for coord in (start_x, start_y, end_x, end_y)):
+        raise ValueError('スワイプの座標と時間を確認してください')
+    steps = max(2, duration_ms // 25)
+    point = {'x': start_x, 'y': start_y, 'pressed': True}
+    async with android_access.connect(manager, endpoint_id) as device:
+        await device.event(point, touch_id=9)
+        try:
+            for step in range(1, steps + 1):
+                await asyncio.sleep(duration_ms / steps / 1000)
+                point.update(x=round(start_x + (end_x - start_x) * step / steps),
+                             y=round(start_y + (end_y - start_y) * step / steps))
+                await device.event(point, touch_id=9)
+        finally:
+            await device.event(dict(point, pressed=False), touch_id=9)
+    return {'sent': True}
+
+
+@export_tool
+async def container_media(endpoint_id: str) -> dict:
+    """Discover speaker output and microphone/camera input. Open the binary WSS URLs with the SSE bearer token. For Chrome mic/camera, append ?tab_id=<ID from browser_tabs> to grant the tab's current site permission for the stream."""
+    return await asyncio.to_thread(lambda: endpoint_media.describe(manager, endpoint_id, wss_base()))
 
 
 @export_tool
@@ -767,7 +851,7 @@ async def browser_tabs(endpoint_id: str) -> list[dict]:
 
 @export_tool
 async def browser_new_tab(endpoint_id: str, url: str = 'about:blank') -> dict:
-    """Open a new Chrome tab, optionally at an HTTP or HTTPS URL."""
+    """Open a Chrome tab at HTTP(S), chrome://extensions/, or a chrome-extension:// URL."""
     return await endpoint_access.new_tab(manager, endpoint_id, url)
 
 
@@ -779,8 +863,15 @@ async def browser_close_tab(endpoint_id: str, tab_id: str) -> dict:
 
 @export_tool
 async def browser_navigate(endpoint_id: str, tab_id: str, url: str) -> dict:
-    """Navigate a Chrome tab to an HTTP or HTTPS URL."""
+    """Navigate to HTTP(S), chrome://extensions/, or a chrome-extension:// URL."""
     return await endpoint_access.navigate(manager, endpoint_id, tab_id, url)
+
+
+@export_tool
+async def browser_history(endpoint_id: str, tab_id: str,
+                          action: Literal['back', 'forward', 'reload'] | None = None) -> dict:
+    """Check a tab's history controls, or go back, go forward, or reload the current page."""
+    return await endpoint_access.navigation_history(manager, endpoint_id, tab_id, action)
 
 
 @export_tool
@@ -793,6 +884,80 @@ async def browser_screen(endpoint_id: str, tab_id: str) -> Image:
 async def browser_input(endpoint_id: str, tab_id: str, event: dict) -> dict:
     """Send text ({type: text, text}), mouse or keyboard input to a Chrome tab."""
     return await endpoint_access.send_input(manager, endpoint_id, tab_id, event)
+
+
+@export_tool
+async def browser_import_session(endpoint_id: str, tab_id: str, origin: str, data: dict) -> dict:
+    """Import user-supplied cookies, localStorage and sessionStorage into the tab's current origin."""
+    return await endpoint_access.import_session(manager, endpoint_id, tab_id, origin, data)
+
+
+@export_tool
+async def browser_selection(endpoint_id: str, tab_id: str) -> dict:
+    """Read the currently selected text in a Chrome tab, including regular text fields."""
+    return await endpoint_access.selection(manager, endpoint_id, tab_id)
+
+
+@export_tool
+async def browser_playwright_connection(endpoint_id: str) -> dict:
+    """Return the authenticated WSS endpoint for Playwright chromium.connect_over_cdp. Use the same bearer token as SSE."""
+    async with endpoint_access.chrome_client(manager, endpoint_id) as client:
+        path = await endpoint_access.browser_debug_path(client)
+    base = await asyncio.to_thread(wss_base)
+    if not base:
+        raise ValueError('Start the authenticated LAN SSE service to connect Playwright')
+    return {'cdp_url': f'{base}/cdp/{endpoint_id}{path}',
+            'transport': 'cdp', 'authorization': 'Use the configured MCP SSE Bearer token'}
+
+
+@export_tool
+async def browser_devtools(endpoint_id: str, tab_id: str, method: str, params: dict | None = None) -> dict:
+    """Send a Chrome DevTools Protocol command to a tab. Use browser_playwright_connection for persistent CDP sessions."""
+    async with endpoint_access.devtools(manager, endpoint_id, tab_id) as browser:
+        return await browser.call(method, params or {})
+
+
+@export_tool
+async def browser_extensions(endpoint_id: str) -> list[dict]:
+    """List unpacked extensions, with the Chrome extension ID, version and enabled state."""
+    return await browser_extensions_api.list_installed(manager, endpoint_id)
+
+
+@export_tool
+async def browser_extension_install(endpoint_id: str, zip_base64: str, extension_id: str | None = None) -> dict:
+    """Install a Manifest V3 ZIP. Supply an existing extension_id to replace its source and reload."""
+    archive = browser_extensions_api.decode_zip(zip_base64)
+    return await browser_extensions_api.install(manager, endpoint_id, archive, extension_id)
+
+
+@export_tool
+async def browser_extension_source(endpoint_id: str, extension_id: str, path: str | None = None) -> dict:
+    """List source files of a managed extension or read a UTF-8 source file by its relative path."""
+    return await browser_extensions_api.source(manager, endpoint_id, extension_id, path)
+
+
+@export_tool
+async def browser_extension_edit(endpoint_id: str, extension_id: str, changes: dict[str, str | None]) -> dict:
+    """Edit UTF-8 source files by relative path and reload. A null value removes a file."""
+    return await browser_extensions_api.edit_source(manager, endpoint_id, extension_id, changes)
+
+
+@export_tool
+async def browser_extension_activate(endpoint_id: str, extension_id: str, tab_id: str) -> dict:
+    """Trigger the extension's toolbar action on the specified Chrome tab."""
+    return await browser_extensions_api.activate(manager, endpoint_id, extension_id, tab_id)
+
+
+@export_tool
+async def browser_extension_developer_mode(endpoint_id: str, tab_id: str, enabled: bool) -> dict:
+    """Toggle Developer mode in the chrome://extensions tab of this profile."""
+    return await endpoint_access.extension_developer_mode(manager, endpoint_id, tab_id, enabled)
+
+
+@export_tool
+async def browser_extension_remove(endpoint_id: str, extension_id: str) -> dict:
+    """Uninstall a managed extension and remove the source uploaded for it."""
+    return await browser_extensions_api.remove(manager, endpoint_id, extension_id)
 
 
 @export_tool

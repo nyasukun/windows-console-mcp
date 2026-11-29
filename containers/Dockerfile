@@ -13,7 +13,9 @@ CMD ["python3", "/opt/console/relay.py", "22", "/usr/sbin/sshd", "-D", "-e", "-f
 FROM common AS browser
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl \
     && curl -fSL --retry 3 https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /tmp/chrome.deb fonts-noto-cjk \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /tmp/chrome.deb fonts-noto-cjk pulseaudio ffmpeg python3-pil \
     && rm -f /tmp/chrome.deb && rm -rf /var/lib/apt/lists/*
+COPY containers/chrome_pipe.py containers/chrome_media.sh containers/pulse_setup.sh containers/container_audio.py containers/virtual_camera.py /opt/console/
+LABEL windows-console.chrome-extensions=1 windows-console.media=3
 ENV HOME=/endpoint/home
-CMD ["python3", "/opt/console/relay.py", "9222", "google-chrome-stable", "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking", "--disable-sync", "--no-first-run", "--no-default-browser-check", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=9222", "--user-data-dir=/endpoint/home/chrome", "--window-size=1365,900", "about:blank"]
+CMD ["python3", "/opt/console/relay.py", "9222", "/bin/sh", "/opt/console/chrome_media.sh", "python3", "/opt/console/chrome_pipe.py", "google-chrome-stable", "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking", "--disable-sync", "--no-first-run", "--no-default-browser-check", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=9222", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging", "--user-data-dir=/endpoint/home/chrome", "--window-size=1365,900", "about:blank"]

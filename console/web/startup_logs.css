@@ -1,0 +1,25 @@
+.startup-log-panel {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  padding: 1rem;
+  background: #0c111a;
+  z-index: 1;
+}
+.startup-log-panel[hidden] { display: none }
+.startup-log-output {
+  width: 100%;
+  margin: 0;
+  padding: .8rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #0c111a;
+  color: #e6edf6;
+  border: 1px solid #344257;
+  border-radius: 6px;
+  font: .85rem/1.5 ui-monospace, monospace;
+}
+#startup-dialog { width: min(760px, calc(100% - 36px)) }
+#startup-dialog .startup-log-output { height: min(48vh, 400px) }
+#startup-dialog footer { display: flex; justify-content: flex-end; margin-top: 1rem }

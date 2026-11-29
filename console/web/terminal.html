@@ -4,14 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Linux SSH · Windows Console</title>
+  <link rel="stylesheet" href="/ui/startup_logs.css">
   <link rel="stylesheet" href="/ui/vendor/xterm.css">
   <link rel="stylesheet" href="/ui/endpoint.css">
   <script defer src="/ui/vendor/xterm.js"></script>
   <script defer src="/ui/vendor/xterm-fit.js"></script>
   <script type="module" src="/ui/terminal.js"></script>
+  <link rel="stylesheet" href="/ui/agent_guide.css">
+  <link rel="stylesheet" href="/ui/session_controls.css">
+  <script type="module" src="/ui/session_controls.js"></script>
 </head>
 <body>
-  <header class="session-header"><strong>Linux SSH</strong><span id="status" role="status">接続中</span><button type="button" id="reconnect" hidden>再接続</button><a href="/vms/">VM・コンテナ管理</a></header>
-  <main id="terminal" aria-label="Linux SSH端末"></main>
+  <header class="session-header"><strong data-session-name>Linux SSH</strong><span id="status" role="status">接続中</span><div data-session-controls role="group" aria-label="共通のコンソール操作"></div></header>
+  <main id="terminal" aria-label="Linux SSH端末">
+    <div id="startup-log" class="startup-log-panel" hidden></div>
+  </main>
 </body>
 </html>

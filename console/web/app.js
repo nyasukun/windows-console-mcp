@@ -1,5 +1,7 @@
 import './walkthrough.js';
 import {SpiceMainConn} from '/spice/main.js';
+import {sessionAPI} from './session_controls.js';
+import {startupLogs} from './startup_logs.js';
 
 const $ = id => document.getElementById(id);
 const surface = $('surface'), frame = $('frame'), stage = $('stage'), display = $('display');
@@ -13,7 +15,6 @@ const iconPaths = {
   type: 'M3 6h12 M9 6v13 M6 19h6 M15 13h6 M18 10v9',
   paste: 'M8 5H5v16h14V5h-3 M9 3h6v4H9z',
   copy: 'M8 8h12v13H8z M16 5V3H4v14h1',
-  expand: 'M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6',
   settings: 'M3 7h4 M11 7h10 M3 17h10 M17 17h4 M7 4v6h4V4z M13 14v6h4v-6z',
   fit: 'M3 9V4h5 M16 4h5v5 M21 15v5h-5 M8 20H3v-5 M7 8h10v8H7z',
   pointer: 'M4 3l15 10-7 1-3 7z',
@@ -52,9 +53,8 @@ const socketURL = path => {
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   return url.href;
 };
-if (location.pathname.startsWith('/vms/')) {
-  document.querySelector('.identity strong').textContent = 'Windows VM';
-}
+const startup = sessionAPI && startupLogs($('startup-log'), sessionAPI + '/logs');
+startup?.show();
 const input = new WebSocket(socketURL('input'));
 let screen, canvas, ready = false, fit = true, received = 0, ack = 0, animation = 0;
 let position = {x:16384,y:16384}, lastSent = '', noticeTimer, composing = false;
@@ -117,13 +117,14 @@ function notify(text) {
 }
 function status() {
   const connected = ready && !!canvas;
+  if (connected) startup?.hide();
   $('status').textContent = connected ? '接続済み' : '接続待ち';
   $('status').classList.toggle('online', connected);
 }
 function failed(text) {
   $('status').textContent = text;
   $('status').classList.remove('online');
-  $('reconnect').hidden = false;
+  startup?.show();
 }
 function send(msg) {
   if (!ready || input.readyState !== WebSocket.OPEN) return false;
@@ -190,7 +191,6 @@ input.onclose = () => {
   for (const p of pending.values()) p.reject(Error('切断されました'));
   pending.clear(); failed('接続が切れました');
 };
-$('reconnect').onclick = () => location.reload();
 let layoutFrame = 0;
 let laidOutCanvas, laidOutWidth, laidOutHeight, laidOutScale;
 
@@ -222,7 +222,6 @@ new MutationObserver(scheduleLayout).observe(display, {
 });
 new ResizeObserver(scheduleLayout).observe(stage);
 $('fit').onclick = () => { fit = !fit; $('fit').setAttribute('aria-pressed', fit); scheduleLayout(); };
-$('full').onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(e=>notify(e.message));
 function coords(e) {
   const r = surface.getBoundingClientRect();
   const clamp = v => Math.min(32767,Math.max(0,Math.round(v)));

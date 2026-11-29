@@ -2,36 +2,185 @@
 import asyncio
 import base64
 import json
+import subprocess
 from contextlib import suppress
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 import asyncssh
+import grpc
 from aiohttp import web
 
+import android_access
 import endpoint_access as access
+import endpoint_media as media
+import browser_extensions as extensions
 from control_config import ROOT
+from stream_utils import until_closed
 
 
-async def until_closed(send, receive):
-    tasks = [asyncio.create_task(send()), asyncio.create_task(receive())]
-    try:
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            task.result()
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+def viewport_options(event):
+    width = access.bounded_int(event, 'width', 0, 3840)
+    height = access.bounded_int(event, 'height', 0, 2160)
+    if not width or not height:
+        raise ValueError('表示領域の幅と高さを指定してください')
+    return dict(width=width, height=height, deviceScaleFactor=1, mobile=False)
 
 
 def install(app, manager):
+    android_viewers = {}
+
     async def console(request):
         try:
             item = manager.endpoint(request.match_info['endpoint_id'])
         except ValueError as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
-        name = 'browser' if item['kind'] == 'browser' else 'terminal'
+        name = {'browser': 'browser', 'linux': 'terminal', 'android': 'android'}[item['kind']]
         return web.FileResponse(ROOT / 'web' / (name + '.html'))
+
+    async def startup_logs(request):
+        try:
+            name, legacy = manager.log_container(request.match_info['resource'], request.match_info['ident'])
+        except (ValueError, RuntimeError) as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        earliest = (datetime.now(timezone.utc) - timedelta(seconds=1)
+                    if request.query.get('fresh') == '1' else None)
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1024, compress=False)
+        await ws.prepare(request)
+
+        async def follow():
+            generation = None
+            while not ws.closed:
+                try:
+                    source = await asyncio.to_thread(manager.log_source, name, legacy)
+                except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired):
+                    source = None
+                if source and not source[1].startswith('0001-') and source != generation:
+                    generation = source
+                    container, started = generation
+                    if earliest is None or datetime.fromisoformat(started) >= earliest:
+                        await ws.send_json({'reset': True})
+                        process = await asyncio.create_subprocess_exec(
+                            'docker', 'container', 'logs', '--follow', '--tail', '150', '--since', started, container,
+                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+                        try:
+                            while chunk := await process.stdout.read(8192):
+                                await ws.send_bytes(chunk)
+                        finally:
+                            if process.returncode is None:
+                                with suppress(ProcessLookupError):
+                                    process.kill()
+                            await process.wait()
+                await asyncio.sleep(.65)
+
+        async def receive():
+            async for _ in ws:
+                pass
+
+        with suppress(OSError):
+            await until_closed(follow, receive)
+        return ws
+
+    async def session_target(request):
+        try:
+            item = manager.session_target(request.match_info['resource'], request.match_info['ident'])
+        except (ValueError, RuntimeError) as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        return web.json_response({key: item[key] for key in ('id', 'name', 'kind') if key in item},
+                                 headers={'Cache-Control': 'no-store'})
+
+    async def android_display(request):
+        endpoint_id = request.match_info['endpoint_id']
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=4096, compress=False)
+        touching = None
+        viewers = android_viewers.setdefault(endpoint_id, set())
+        touch_id = next((ident for ident in range(9) if ident not in viewers), None)
+        if touch_id is None:
+            raise web.HTTPServiceUnavailable(text='Androidコンソールの接続数が上限に達しました')
+        viewers.add(touch_id)
+        try:
+            async with android_access.connect(manager, endpoint_id) as device:
+                await ws.prepare(request)
+
+                async def send():
+                    last = 0
+                    geometry = None
+                    async for frame in device.frames():
+                        now = asyncio.get_running_loop().time()
+                        if not frame.image or now - last < 1 / 30:
+                            continue
+                        current = frame.format.rotation.rotation
+                        if geometry is None or current != geometry[2]:
+                            picture = await device.screenshot()
+                            width, height = sorted((picture.format.width, picture.format.height))
+                            if not width or not height:
+                                continue
+                            geometry = (width, height, current)
+                            await ws.send_json(dict(width=width, height=height, rotation=current))
+                        await ws.send_bytes(frame.image)
+                        last = now
+
+                async def receive():
+                    nonlocal touching
+                    async for message in ws:
+                        if message.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        try:
+                            event = message.json()
+                            await device.event(event, touch_id)
+                            if 'pressed' in event:
+                                touching = dict(event, pressed=False) if event['pressed'] else None
+                        except ValueError as exc:
+                            await ws.send_json({'error': str(exc)})
+
+                try:
+                    await until_closed(send, receive)
+                finally:
+                    if touching:
+                        with suppress(grpc.RpcError, OSError, TimeoutError):
+                            await device.event(touching, touch_id)
+        except (ValueError, OSError, grpc.RpcError, TimeoutError) as exc:
+            if not ws.prepared:
+                raise web.HTTPServiceUnavailable(text='Androidに接続できません') from exc
+            await ws.close(code=1011)
+        finally:
+            viewers.remove(touch_id)
+            if not viewers:
+                android_viewers.pop(endpoint_id, None)
+        return ws
+
+    async def media_socket(request):
+        endpoint_id = request.match_info['endpoint_id']
+        channel = request.match_info['channel']
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=media.CAMERA_LIMIT, compress=False)
+        async def incoming():
+            async for message in ws:
+                if message.type == aiohttp.WSMsgType.BINARY:
+                    yield message.data
+                elif message.type == aiohttp.WSMsgType.TEXT:
+                    raise ValueError('バイナリフレームを送信してください')
+
+        try:
+            await media.serve(manager, endpoint_id, channel, facing=request.query.get('facing'),
+                              tab_id=request.query.get('tab_id'), site_origin=request.query.get('site_origin'),
+                              accept=lambda: ws.prepare(request),
+                              incoming=incoming, send=ws.send_bytes)
+        except (ValueError, OSError, grpc.RpcError, aiohttp.ClientError, TimeoutError) as exc:
+            if not ws.prepared:
+                raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+            with suppress(OSError):
+                if isinstance(exc, ValueError):
+                    await ws.send_json({'error': str(exc)})
+                await ws.close(code=1011)
+        return ws
+
+    async def media_info(request):
+        try:
+            result = await asyncio.to_thread(media.describe, manager, request.match_info['endpoint_id'])
+            return web.json_response(result,
+                                     headers={'Cache-Control': 'no-store'})
+        except (ValueError, OSError) as exc:
+            return web.json_response({'error': str(exc)}, status=400)
 
     async def tabs(request):
         endpoint_id = request.match_info['endpoint_id']
@@ -55,13 +204,36 @@ def install(app, manager):
             return web.json_response({'error': str(exc) or 'Chromeに接続できません'}, status=503)
         return web.json_response(result)
 
+    async def history(request):
+        try:
+            action = None
+            if request.method == 'POST':
+                body = await request.json()
+                if not isinstance(body, dict) or body.get('action') is None:
+                    raise ValueError('履歴操作を指定してください')
+                action = body['action']
+            data = await access.navigation_history(manager, request.match_info['endpoint_id'],
+                                                   request.match_info['tab_id'], action)
+        except (ValueError, TypeError, KeyError) as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+        except (OSError, aiohttp.ClientError, TimeoutError) as exc:
+            return web.json_response({'error': str(exc) or 'Chromeに接続できません'}, status=503)
+        return web.json_response(data, headers={'Cache-Control': 'no-store'})
+
     async def display(request):
         endpoint_id, tab_id = request.match_info['endpoint_id'], request.match_info['tab_id']
-        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16384)
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16384, compress=False)
         try:
             async with access.devtools(manager, endpoint_id, tab_id, activate=True) as browser:
-                start = await browser.send('Page.startScreencast', {'format': 'jpeg', 'quality': 78})
+                if 'width' in request.query or 'height' in request.query:
+                    dimensions = {key: int(request.query.get(key, '0')) for key in ('width', 'height')}
+                    await browser.call('Emulation.setDeviceMetricsOverride', viewport_options(dimensions))
+                options = {'format': 'jpeg', 'quality': 78}
+                first = await browser.call('Page.captureScreenshot', options)
+                start = await browser.send('Page.startScreencast', options)
                 await ws.prepare(request)
+                await ws.send_bytes(base64.b64decode(first['data']))
+                permissions = {}
 
                 async def send():
                     async for message in browser.websocket:
@@ -81,17 +253,83 @@ def install(app, manager):
                         if message.type != aiohttp.WSMsgType.TEXT:
                             continue
                         try:
-                            command, params = access.browser_event(message.json())
+                            event = message.json()
+                            if isinstance(event, dict) and event.get('type') == 'resize':
+                                command = 'Emulation.setDeviceMetricsOverride'
+                                params = viewport_options(event)
+                            elif isinstance(event, dict) and event.get('type') == 'media-permission':
+                                channel = event.get('channel')
+                                request_id = access.bounded_int(event, 'id', 0, 2147483647)
+                                try:
+                                    enabled = event.get('enabled')
+                                    if channel not in ('microphone', 'camera') or type(enabled) is not bool:
+                                        raise ValueError('マイクまたはカメラを指定してください')
+                                    origin = access.normalize_origin(event.get('origin'))
+                                    key = (origin, channel)
+                                    if enabled and key not in permissions:
+                                        if len(permissions) >= 8:
+                                            raise ValueError('デバイスの許可数が上限に達しました')
+                                        lease = access.media_permission(manager, endpoint_id, tab_id, channel, origin)
+                                        await lease.__aenter__()
+                                        permissions[key] = lease
+                                    elif not enabled and (lease := permissions.pop(key, None)):
+                                        await lease.__aexit__(None, None, None)
+                                    await ws.send_json({'permission': request_id, 'error': None})
+                                except ValueError as exc:
+                                    await ws.send_json({'permission': request_id, 'error': str(exc)})
+                                continue
+                            else:
+                                command, params = access.browser_event(event)
                             await browser.send(command, params)
                         except ValueError as exc:
                             await ws.send_json({'error': str(exc)})
 
-                await until_closed(send, receive)
+                try:
+                    await until_closed(send, receive)
+                finally:
+                    for lease in permissions.values():
+                        with suppress(OSError, TimeoutError):
+                            await lease.__aexit__(None, None, None)
         except (ValueError, OSError, aiohttp.ClientError, TimeoutError) as exc:
             if not ws.prepared:
                 raise web.HTTPServiceUnavailable(text=str(exc) or 'Chromeに接続できません') from exc
             await ws.close(code=1011)
         return ws
+
+    async def import_session(request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) != {'origin', 'data'}:
+                raise ValueError('オリジンとセッションデータを指定してください')
+            outcome = await access.import_session(manager, request.match_info['endpoint_id'],
+                                                  request.match_info['tab_id'], **body)
+        except (ValueError, TypeError):
+            return web.json_response({'error': '取り込めません。対象タブ、オリジン、JSONを確認してください'}, status=400)
+        except (OSError, aiohttp.ClientError, TimeoutError):
+            return web.json_response({'error': 'Chromeに接続できません'}, status=503)
+        return web.json_response(outcome, headers={'Cache-Control': 'no-store'})
+
+    async def browser_tools(request):
+        endpoint_id = request.match_info['endpoint_id']
+        try:
+            if 'tab_id' in request.match_info:
+                result = await access.selection(manager, endpoint_id, request.match_info['tab_id'])
+            elif request.method == 'GET':
+                result = await extensions.list_installed(manager, endpoint_id)
+            else:
+                if request.content_type != 'application/zip':
+                    raise web.HTTPUnsupportedMediaType()
+                archive = bytearray()
+                async for chunk in request.content.iter_chunked(65536):
+                    archive += chunk
+                    if len(archive) > extensions.MAX_ZIP:
+                        raise ValueError('ZIPは8 MiBまでです')
+                result = await extensions.install(manager, endpoint_id, archive)
+        except (ValueError, KeyError) as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+        except (OSError, aiohttp.ClientError, TimeoutError):
+            return web.json_response({'error': 'Chromeに接続できません'}, status=503)
+        return web.json_response(result, headers={'Cache-Control': 'no-store'})
 
     async def terminal(request):
         endpoint_id = request.match_info['endpoint_id']
@@ -128,9 +366,21 @@ def install(app, manager):
 
     app.router.add_get('/endpoints/{endpoint_id}/console/', console)
     base = '/api/endpoints/{endpoint_id}'
+    resource = r'/api/{resource:vms|endpoints}/{ident:[0-9a-f]{12}}'
+    app.router.add_get(resource + '/logs', startup_logs)
+    app.router.add_get(resource + '/session', session_target)
     app.router.add_route('GET', base + '/browser/tabs', tabs)
     app.router.add_route('POST', base + '/browser/tabs', tabs)
     app.router.add_route('PUT', base + '/browser/tabs/{tab_id}', tabs)
     app.router.add_route('DELETE', base + '/browser/tabs/{tab_id}', tabs)
+    app.router.add_get(base + '/browser/tabs/{tab_id}/history', history)
+    app.router.add_post(base + '/browser/tabs/{tab_id}/history', history)
     app.router.add_get(base + '/browser/display/{tab_id}', display)
+    app.router.add_get(base + '/android/display', android_display)
+    app.router.add_get(base + '/media', media_info)
+    app.router.add_get(base + '/media/{channel}', media_socket)
+    app.router.add_post(base + '/browser/tabs/{tab_id}/session', import_session)
+    app.router.add_get(base + '/browser/tabs/{tab_id}/selection', browser_tools)
+    app.router.add_get(base + '/browser/extensions', browser_tools)
+    app.router.add_post(base + '/browser/extensions', browser_tools)
     app.router.add_get(base + '/terminal', terminal)

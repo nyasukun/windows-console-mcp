@@ -5,16 +5,41 @@ const element = (tag, text, className) => {
   return node;
 };
 
+const deviceMime = 'application/x-windows-console-device';
+const deviceKey = item => (item.kind ? 'container/' : 'vm/') + item.id;
+
+export function makeDeviceDraggable(node, item, canMove) {
+  if (!canMove(item)) return;
+  node.draggable = true;
+  node.classList.add('device-drag-source');
+  node.title = 'セグメントへドラッグして接続先を変更';
+  node.ondragstart = event => {
+    if (!canMove(item)) {
+      event.preventDefault();
+      return;
+    }
+    event.dataTransfer.setData(deviceMime, deviceKey(item));
+    event.dataTransfer.effectAllowed = 'move';
+  };
+}
+
 function stage(text, detail, className) {
   const node = element('div', undefined, 'graph-node ' + className);
   node.append(element('strong', text), element('span', detail, 'meta'));
   return node;
 }
 
+function managedStage(text, detail, className) {
+  const node = stage(text, detail, className);
+  node.classList.add('system-node');
+  node.append(element('span', 'システム管理 · 変更不可', 'meta'));
+  return node;
+}
+
 function upstream(state) {
   const nodes = element('div', undefined, 'graph-uplink');
   nodes.append(stage('インターネット', '公開 IPv4・TCP / DNS', 'external-node'),
-    stage('透過プロキシ', state, 'proxy-node'));
+    managedStage('透過プロキシ', state, 'proxy-node'));
   return nodes;
 }
 
@@ -42,16 +67,12 @@ export function topologyGraph(inventory, ui) {
   function vmNode(vm) {
     const node = element('li', undefined, 'graph-vm');
     const changeable = ui.canMove(vm);
-    if (changeable) {
-      node.draggable = true;
-      node.ondragstart = event => {
-        event.dataTransfer.setData('application/x-windows-console-vm', vm.id);
-        event.dataTransfer.effectAllowed = 'move';
-      };
-    }
+    makeDeviceDraggable(node, vm, ui.canMove);
     node.append(element('strong', vm.name), ui.state(vm));
-    if (vm.kind) node.append(element('span', [vm.kind === 'browser' ? 'Chrome' : 'Linux', vm.address]
+    if (vm.kind) node.append(element('span', [{browser: 'Chrome', linux: 'Linux', android: 'Android'}[vm.kind], vm.address]
       .filter(Boolean).join(' · '), 'meta'));
+    if (!vm.topology_id && vm.internet_enabled) node.append(element('span', '個別NAT 有効', 'meta'));
+    if (vm.status === 'running') node.append(ui.consoleLink(vm));
     if (changeable) {
       const button = ui.button('接続先を変更', () => ui.move(vm));
       button.setAttribute('aria-label', vm.name + ' の接続先を変更');
@@ -67,10 +88,10 @@ export function topologyGraph(inventory, ui) {
     return list;
   }
 
-  const vmById = new Map(devices.filter(vm => !vm.legacy_container).map(vm => [vm.id, vm]));
+  const vmById = new Map(devices.filter(vm => !vm.legacy_container).map(vm => [deviceKey(vm), vm]));
   function dropTarget(board, topologyId, segment) {
     function isVMDrag(event) {
-      return !ui.busy && event.dataTransfer.types.includes('application/x-windows-console-vm');
+      return !ui.busy && event.dataTransfer.types.includes(deviceMime);
     }
     board.ondragover = event => {
       if (!isVMDrag(event)) return;
@@ -85,14 +106,14 @@ export function topologyGraph(inventory, ui) {
       board.classList.remove('drop-active');
       if (!isVMDrag(event)) return;
       event.preventDefault();
-      const vm = vmById.get(event.dataTransfer.getData('application/x-windows-console-vm'));
+      const vm = vmById.get(event.dataTransfer.getData(deviceMime));
       if (vm && ui.canMove(vm) && (vm.topology_id !== topologyId || vm.segment !== segment)) {
         ui.attach(vm, topologyId, segment);
       }
     };
   }
 
-  view.append(element('p', '停止中のVMやコンテナは、ドラッグまたは「接続先を変更」で移動できます。', 'graph-help meta'));
+  view.append(element('p', '停止中のVMやコンテナを一覧または図からセグメントにドラッグします。接続を外すときは「未接続の機器」にドロップします。', 'graph-help meta'));
   for (const topology of inventory.topologies) {
     const board = element('section', undefined, 'topology-board');
     board.setAttribute('aria-label', topology.name);
@@ -114,9 +135,9 @@ export function topologyGraph(inventory, ui) {
       ui.serviceState(topology.router_status), 'DHCP・セグメント間ルーティング',
       ...(!topology.proxy ? ['外部接続なし'] : [])
     ].join(' · ');
-    graph.append(stage('ルーター', routerText, 'router-node'));
+    graph.append(managedStage('ルーター', routerText, 'router-node'));
     if (topology.dns != null) {
-      graph.append(stage('DNS', ui.serviceState(topology.dns_status) + ' · ' + topology.dns.length + ' 件',
+      graph.append(managedStage('DNS', ui.serviceState(topology.dns_status) + ' · ' + topology.dns.length + ' 件',
         'dns-node'));
     }
     const branches = element('div', undefined, 'graph-branches');
@@ -141,6 +162,15 @@ export function topologyGraph(inventory, ui) {
   dropTarget(disconnected, null, null);
   view.append(disconnected);
   return view;
+}
+
+export function fileTransferServices(vms) {
+  const cards = document.createDocumentFragment();
+  for (const vm of vms) {
+    const node = managedStage(vm.name + ' のファイル転送', 'Windows VM専用 · 転送時に起動', 'transfer-node');
+    cards.append(node);
+  }
+  return cards;
 }
 
 export function topologyEditor(item, members, ui) {

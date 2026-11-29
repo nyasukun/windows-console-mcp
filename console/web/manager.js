@@ -1,5 +1,6 @@
-import {openAgentGuide} from './agent_guide.js';
-import {topologyEditor, topologyGraph} from './topology.js';
+import {openAgentGuide as loadAgentGuide} from './agent_guide.js';
+import {startupLogs} from './startup_logs.js';
+import {fileTransferServices, makeDeviceDraggable, topologyEditor, topologyGraph} from './topology.js';
 
 const $ = id => document.getElementById(id);
 const editor = $('editor');
@@ -7,6 +8,10 @@ const fields = $('fields');
 let inventory, submit, afterSubmit, busy = false;
 let latestRefresh = 0;
 const painted = new Map();
+
+function openAgentGuide(item) {
+  void loadAgentGuide(item).catch(error => message($('message'), error.message));
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -43,7 +48,14 @@ async function refresh({paint = true} = {}) {
     const result = await api('management');
     if (request !== latestRefresh) return;
     inventory = result;
-    if (paint && !busy) render();
+    if (paint && !busy) {
+      render();
+      const target = document.getElementById(location.hash.slice(1));
+      if (target) {
+        target.scrollIntoView({block: 'center'});
+        target.focus({preventScroll: true});
+      }
+    }
     message($('message'), inventory.docker_error);
   } catch (error) {
     if (request === latestRefresh) message($('message'), error.message);
@@ -158,6 +170,8 @@ function renderVMs(topologies) {
   const rows = table.createTBody();
   for (const vm of inventory.vms) {
     const row = rows.insertRow();
+    identifyDevice(row, vm);
+    makeDeviceDraggable(row, vm, canMove);
     const identity = row.insertCell();
     identity.append(element('strong', vm.name), element('div', config(vm), 'meta'));
     if (vm.legacy_container) identity.append(element('div', vm.image_id, 'meta'));
@@ -173,8 +187,7 @@ function renderVMs(topologies) {
     const actions = element('div', undefined, 'actions');
     const path = `vms/${vm.id}`;
     if (vm.status === 'running') {
-      const consoleLink = element('a', 'コンソール');
-      consoleLink.href = `/vms/${vm.id}/console/`;
+      const consoleLink = consoleLinkFor(vm);
       actions.append(consoleLink, action('停止', () => operate(path + '/stop', 'POST', {}, {
         progress: vm.name + ' の Windows の終了を待っています…', vmId: vm.id, onError: () => offerRecovery(vm)
       })));
@@ -194,13 +207,8 @@ function renderVMs(topologies) {
       }, {danger: true}));
       actions.append(menu);
     } else if (stopped.has(vm.status)) {
-      actions.append(action('起動', () => operate(path + '/start', 'POST', {}, {
-        progress: vm.name + ' を起動しています…', vmId: vm.id
-      })));
-      actions.append(action('起動してコンソールを開く', () => operate(path + '/start', 'POST', {}, {
-        progress: vm.name + ' を起動しています…', vmId: vm.id,
-        onSuccess: () => location.assign(`/vms/${vm.id}/console/`)
-      })));
+      actions.append(action('起動', () => startDevice(vm, false)),
+        action('起動して開く', () => startDevice(vm, true)));
       if (!vm.legacy_container) {
         actions.append(action('接続先を変更', () => openNetwork(vm)));
         if (!vm.topology_id) actions.append(action('インターネット設定', () => openInternet(vm)));
@@ -214,7 +222,7 @@ function renderVMs(topologies) {
         progress: vm.name + ' を削除しています…', vmId: vm.id
       }), {danger: true}));
     }
-    if (vm.status !== 'deleting') actions.append(action('AIエージェントで操作', () => openAgentGuide(vm)));
+    if (vm.status !== 'deleting') addSessionActions(actions, vm);
     row.insertCell().append(actions);
   }
   const scroll = element('div', undefined, 'scroll');
@@ -268,46 +276,101 @@ function render() {
   paintSection('images', inventory.images, renderISOs);
   paintSection('endpoints', [inventory.endpoints, topologyNames], () => renderEndpoints(new Map(topologyNames)));
   paintSection('topologies', [inventory.topologies, inventory.vms, inventory.endpoints], renderTopologies);
+  paintSection('system-services', inventory.vms.map(vm => [vm.id, vm.name]), () => {
+    $('system-section').hidden = !inventory.vms.length;
+    $('system-services').replaceChildren(fileTransferServices(inventory.vms));
+  });
+}
+
+function canMove(item) {
+  return !busy && !item.legacy_container && stopped.has(item.status);
 }
 
 function resourcePath(item) {
   return `${item.kind ? 'endpoints' : 'vms'}/${item.id}`;
 }
 
+function identifyDevice(node, item) {
+  node.id = 'device-' + resourcePath(item).replace('/', '-');
+  node.tabIndex = -1;
+}
+
+function consoleLinkFor(item) {
+  const link = element('a', 'コンソールを開く');
+  link.href = '/' + resourcePath(item) + '/console/';
+  return link;
+}
+
+function addSessionActions(actions, item) {
+  if (item.status !== 'stopped') actions.append(action('ログ', () => openDeviceLogs(item)));
+  actions.append(action('AIエージェントで操作', () => openAgentGuide(item)));
+}
+
+function openDeviceLogs(item, starting = false) {
+  const dialog = $('startup-dialog');
+  const status = $('startup-status');
+  const output = $('startup-output');
+  const close = $('startup-close');
+  const path = resourcePath(item);
+  output.replaceChildren();
+  const logs = startupLogs(output, '/api/' + path + '/logs', {fresh: starting});
+  $('startup-heading').textContent = starting ? '起動ログ' : 'ログ';
+  status.textContent = starting ? item.name + ' を起動しています…' : item.name;
+  close.disabled = starting;
+  dialog.addEventListener('close', logs.stop, {once: true});
+  dialog.oncancel = event => { if (close.disabled) event.preventDefault(); };
+  close.onclick = () => dialog.close();
+  dialog.showModal();
+  logs.show();
+  return {dialog, status, close, path};
+}
+
+async function startDevice(item, open) {
+  if (busy) return;
+  const {dialog, status, close, path} = openDeviceLogs(item, true);
+  let failed = false;
+  await operate(path + '/start', 'POST', {}, {
+    onSuccess: open ? () => location.assign(consoleLinkFor(item).href) : undefined,
+    onError: () => {
+      failed = true;
+      status.textContent = $('message').textContent;
+    }
+  });
+  close.disabled = false;
+  if (!failed && !open) dialog.close();
+}
+
 function renderEndpoints(topologies) {
   const cards = (inventory.endpoints || []).map(item => {
     const card = element('div', undefined, 'card');
+    identifyDevice(card, item);
+    makeDeviceDraggable(card, item, canMove);
     const detail = element('div');
-    const kind = item.kind === 'browser' ? 'Chrome' : 'Linux';
-    const network = item.address ? [topologies.get(item.topology_id), item.segment, item.address].join(' · ') : '未接続';
+    const kind = {browser: 'Chrome', linux: 'Linux', android: 'Android'}[item.kind];
+    const network = item.address ? [topologies.get(item.topology_id), item.segment, item.address].join(' · ') :
+      item.internet_enabled ? '個別NAT 有効' : '外部接続なし';
     detail.append(element('strong', item.name), element('div', kind + ' · ' + network, 'meta'), stateBadge(item));
     const buttons = element('div', undefined, 'actions');
     const path = resourcePath(item);
-    const consoleURL = '/' + path + '/console/';
-    if (item.status === 'running') {
-      const link = element('a', item.kind === 'browser' ? 'ブラウザーを開く' : 'SSH端末を開く');
-      link.href = consoleURL;
-      buttons.append(link);
-    }
+    if (item.status === 'running') buttons.append(consoleLinkFor(item));
     if (['running', 'paused', 'restarting'].includes(item.status)) {
       buttons.append(action('停止', () => operate(path + '/stop', 'POST', {}, {
         progress: item.name + ' を停止しています…'
       })));
     } else if (stopped.has(item.status)) {
-      const launch = open => operate(path + '/start', 'POST', {}, {
-        progress: item.name + ' を起動しています…', onSuccess: open ? () => location.assign(consoleURL) : undefined
-      });
-      buttons.append(action('起動', () => launch(false)), action('起動して開く', () => launch(true)),
+      buttons.append(action('起動', () => startDevice(item, false)), action('起動して開く', () => startDevice(item, true)),
       action('接続先を変更', () => openNetwork(item)), action('削除', () => operate(path, 'DELETE', {}, {
         confirmation: `「${item.name}」とコンテナのデータを完全に削除しますか？`,
         progress: item.name + ' を削除しています…'
       }), {danger: true}));
+      if (!item.topology_id) buttons.append(action('インターネット設定', () => openInternet(item)));
+      buttons.append(action('Compose / Dockerfile', () => openProject(item)));
     }
-    buttons.append(action('AIエージェントで操作', () => openAgentGuide(item)));
+    addSessionActions(buttons, item);
     card.append(detail, buttons);
     return card;
   });
-  $('endpoints').replaceChildren(...(cards.length ? cards : [empty('Chrome または Linux コンテナを作成できます。')]));
+  $('endpoints').replaceChildren(...(cards.length ? cards : [empty('Chrome、Android、Linuxのコンテナを作成できます。')]));
 }
 
 function renderISOs() {
@@ -338,7 +401,8 @@ function renderTopologies() {
     power: (item, running) => operate(`topologies/${item.id}/power`, 'PUT', {running}, {
       progress: item.name + (running ? ' のネットワークを起動しています…' : ' のネットワークを停止しています…')
     }),
-    canMove: vm => !busy && stopped.has(vm.status),
+    canMove,
+    consoleLink: consoleLinkFor,
     attach: (vm, topology_id, segment) => operate(resourcePath(vm) + '/network', 'PUT', {topology_id, segment}, {
       progress: vm.name + ' の接続先を変更しています…', vmId: vm.id
     }),
@@ -540,8 +604,13 @@ function openVM() {
 function openEndpoint() {
   dialog('コンテナを作成', '作成', () => {
     const name = input('コンテナ名', '', {maxLength: 80});
-    const kind = select('種類', 'browser', [['browser', 'Chrome'], ['linux', 'Linux']]);
-    const network = networkFields();
+    const kind = select('種類', 'browser', [['browser', 'Chrome'], ['android', 'Android'], ['linux', 'Linux']]);
+    const network = networkFields(undefined, true);
+    const guide = action('AIエージェントで操作', () => openAgentGuide({
+      name: name.value, kind: kind.value, network: network()
+    }));
+    guide.classList.add('agent-guide-entry');
+    fields.append(guide);
     return () => ({name: name.value, kind: kind.value, ...network()});
   }, 'endpoints', 'POST');
 }
@@ -549,7 +618,7 @@ function openEndpoint() {
 function natField(enabled) {
   const checkbox = field('インターネット接続を有効にする（個別NAT）',
     Object.assign(element('input'), {type: 'checkbox', checked: enabled}));
-  const description = element('p', 'Windows の初回設定でオンライン接続が必要な場合に有効にします。', 'meta');
+  const description = element('p', 'トポロジーに接続していないときの外部通信を許可します。', 'meta');
   const group = element('div', undefined, 'field nat-setting');
   checkbox.closest('.field').before(group);
   group.append(checkbox.closest('.field'), description);
@@ -560,7 +629,24 @@ function openInternet(vm) {
   dialog(`${vm.name} のインターネット設定`, '保存', () => {
     const nat = natField(!!vm.internet_enabled);
     return () => ({enabled: nat.checked});
-  }, `vms/${vm.id}/internet`, 'PUT');
+  }, resourcePath(vm) + '/internet', 'PUT');
+}
+
+async function openProject(item) {
+  const endpoint = resourcePath(item) + '/project';
+  try {
+    const project = await api(endpoint, 'POST');
+    dialog(`${item.name} の Compose / Dockerfile`, 'ビルドして適用', () => {
+      fields.append(element('p', 'ホストで下のファイルを編集します。通常の起動・停止ではコンテナのデータを保持します。'));
+      for (const [label, path] of [['Compose', project.compose], ['Dockerfile', project.dockerfile]]) {
+        fields.append(element('strong', label), element('code', path, 'meta'));
+      }
+      fields.append(element('p', '適用するとコンテナを作り直します。ホームとChromeプロファイルは残り、Linuxのホーム外に直接加えた変更は置き換わります。', 'meta'));
+      return () => ({});
+    }, endpoint + '/apply', 'POST');
+  } catch (error) {
+    message($('message'), error.message);
+  }
 }
 
 function openNetwork(vm) {
