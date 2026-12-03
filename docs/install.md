@@ -76,4 +76,24 @@ AIエージェントに最初の VM の作成を依頼する場合は、VM 管�
 | Windows の「ネットワークに接続しましょう」で「インターネットなし」と表示される | スタンドアロン VM を停止し、一覧の「インターネット設定」で個別 NAT を有効にして「起動して開く」を押します。初回設定が地域選択に戻った場合は、選択し直して進めます。トポロジーを使う場合はルーターと透過プロキシの設定を確認します。 |
 | 停止中のまま待ちが終わらない | Windows がインストール中なら処理の完了を待ちます。通常停止が進まない場合は VM 行の「その他」から「強制停止」を選べます。「強制停止して削除」で仮想ディスクも消えます。 |
 
+### 起動直後に Windows の時刻がずれる
+
+Windows 11 Pro を `Tokyo Standard Time` で使う構成では、Windows が QEMU の UTC の仮想 RTC を日本時間として読むと、Windows の UTC が起動時に約9時間遅れます。NTP 同期で補正されるまで、Duo Authentication for Windows Logon が `Bad request timestamp () [40105]` を返すことがあります。Duo を導入する前に、Windows の UTC とホストの `date -u` を比較してください。 [QEMU の RTC 設定](https://qemu.readthedocs.io/en/v10.2.4/system/invocation.html) · [Cisco Duo の導入ガイド](https://duo.com/docs/rdp)
+
+```powershell
+Get-TimeZone | Select-Object -ExpandProperty Id
+[DateTimeOffset]::UtcNow.ToString('o')
+w32tm /query /source
+w32tm /query /status
+```
+
+この RTC の食い違いを確認した場合は、対象 VM の管理者 PowerShell で Windows が仮想 RTC を UTC として扱うよう設定します。
+
+```powershell
+reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' /v RealTimeIsUniversal /t REG_DWORD /d 1 /f
+shutdown.exe /s /t 0
+```
+
+電源が切れたら VM 管理から起動し、Windows の UTC をホストと再比較します。同じ構成の検証では、設定前に同期で約9時間の補正がかかり、設定後は完全シャットダウンからの起動直後に約1.24秒の差でした。Windows の表示は日本時間を維持します。Windows Time の同期元を確認し、Duo 導入後は通常の MFA でサインインを検証してください。
+
 すでに利用中の環境は [アップグレードと復旧](upgrade.md) を参照してください。
