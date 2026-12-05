@@ -70,6 +70,8 @@ def nvidia_hardware(kind):
     arguments = ['--gpu', os.environ.get(f'WINDOWS_{kind.upper()}_GPU', '0')]
     if kind == 'browser':
         arguments.append('--chrome')
+        if fallback := os.environ.get('WINDOWS_BROWSER_NVIDIA_FALLBACK_DIR'):
+            arguments += ['--fallback', fallback]
     result = subprocess.run([sys.executable, str(hardware), *arguments],
                             capture_output=True, text=True, timeout=15)
     if result.returncode:
@@ -84,7 +86,9 @@ def android_hardware():
 def browser_gpu_key():
     selector = os.environ.get('WINDOWS_BROWSER_GPU', '0')
     version = Path('/sys/module/nvidia/version')
-    return selector + '@' + (version.read_text().strip() if version.is_file() else '')
+    key = selector + '@' + (version.read_text().strip() if version.is_file() else '')
+    fallback = os.environ.get('WINDOWS_BROWSER_NVIDIA_FALLBACK_DIR', '')
+    return key + '@' + fallback if fallback else key
 
 
 def gpu_needs_update(manager, item, name):

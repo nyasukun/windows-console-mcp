@@ -36,7 +36,6 @@ from pydantic import AnyUrl
 CONSOLE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CONSOLE))
 import endpoint_access
-import endpoint_runtime
 import server
 from qmp import Monitor
 from vm_manager import VMManager
@@ -337,10 +336,6 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
         await self.page.goto(self.base + '/vms/')
         card = self.card(item['name'])
         await expect(card.get_by_text('NVIDIA GPUを使用')).to_be_visible()
-        hardware = os.getenv('WINDOWS_CHROME_GPU_E2E_HARDWARE_JSON')
-        if hardware:
-            self.enterContext(patch.object(endpoint_runtime, 'nvidia_hardware',
-                                           return_value=json.loads(Path(hardware).read_text())))
         await card.get_by_role('button', name='起動して開く').click()
         try:
             await self.page.wait_for_url(self.base + f'/endpoints/{endpoint_id}/console/', timeout=30000)
