@@ -16,6 +16,11 @@ button:hover { background: #324561 }
 .session-header a { margin-inline-start: auto }
 #status { color: #aec3df; font-size: .86rem }
 .tabs-bar { display: flex; gap: .4rem; padding: .45rem; border-bottom: 1px solid var(--line); background: #181f2d }
+.tabs-bar[hidden] { display: none }
+#terminal-tabs { align-items: center; flex-wrap: wrap }
+#tabs [aria-selected="true"] { border-color: #92bdfa; background: #2a4673 }
+#session-error { color: #ffd0d0; flex-basis: 100% }
+#session-error:empty { display: none }
 #tabs { display: flex; flex: 1; min-width: 0; overflow-x: auto; gap: .35rem }
 .tab-pair { display: flex; flex-shrink: 0; border-radius: 7px; border: 1px solid transparent; background: #202b3e }
 .tab-pair.active { border-color: #92bdfa; background: #2a4673 }

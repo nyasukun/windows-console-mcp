@@ -52,6 +52,30 @@ class ManagedVMTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual((await service.vm_inventory())['vms'], [])
 
+    async def test_gpu_settings_are_shared_with_mcp_and_require_stopped_devices(self):
+        template = await service.vm_template_save(**self.template)
+        vm = await service.vm_create('Accelerated Windows', template['id'], gpu_enabled=True)
+        browser = await service.container_create('Accelerated Chrome', 'browser', gpu_enabled=True)
+        self.assertTrue(vm['gpu_enabled'])
+        self.assertTrue(browser['gpu_enabled'])
+        for item, resource, container in [
+            (vm, 'vms', self.manager.vm_container(vm)),
+            (browser, 'endpoints', self.manager.endpoint_name(browser['id'])),
+        ]:
+            url = f"/api/{resource}/{item['id']}/gpu"
+            self.statuses.return_value = {container: 'running'}
+            response = await self.client.put(url, json={'enabled': False}, headers=self.origin)
+            self.assertEqual(response.status, 409, await response.text())
+            self.statuses.return_value = {}
+            response = await self.client.put(url, json={'enabled': False}, headers=self.origin)
+            self.assertEqual(response.status, 200, await response.text())
+            self.assertFalse((await response.json())['gpu_enabled'])
+        inventory = await service.vm_inventory()
+        self.assertFalse(inventory['vms'][0]['gpu_enabled'])
+        self.assertFalse(inventory['endpoints'][0]['gpu_enabled'])
+        with self.assertRaises(ValueError):
+            await service.container_create('Linux', 'linux', gpu_enabled=True)
+
     async def test_web_rejects_cross_origin_mutations_and_invalid_topologies(self):
         response = await self.client.post('/api/templates', json=self.template,
                                           headers={'Origin': 'https://example.org'})

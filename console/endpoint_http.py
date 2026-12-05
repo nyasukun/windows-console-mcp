@@ -17,6 +17,7 @@ import android_apk
 import endpoint_access as access
 import endpoint_media as media
 import browser_extensions as extensions
+import linux_tmux
 from control_config import ROOT
 from stream_utils import until_closed
 from endpoint_walkthrough import CHROME_TAB_SCOPE, ENDPOINT_SCOPE, EndpointWalkthroughs
@@ -391,12 +392,34 @@ def install(app, manager):
             return web.json_response({'error': 'Chromeに接続できません'}, status=503)
         return web.json_response(result, headers={'Cache-Control': 'no-store'})
 
+    async def terminal_sessions(request):
+        endpoint_id = request.match_info['endpoint_id']
+        try:
+            if request.method == 'PUT':
+                result = await linux_tmux.sessions(manager, endpoint_id)
+            else:
+                body = await request.json()
+                if not isinstance(body, dict) or set(body) != {'session'}:
+                    raise ValueError('セッション名を指定してください')
+                result = await linux_tmux.create(manager, endpoint_id, body['session'])
+        except ValueError as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+        except (OSError, asyncssh.Error, TimeoutError):
+            return web.json_response({'error': 'SSHに接続できません'}, status=503)
+        return web.json_response(result, headers={'Cache-Control': 'no-store'})
+
     async def terminal(request):
         endpoint_id = request.match_info['endpoint_id']
+        command = ()
+        if 'session' in request.query:
+            try:
+                command = (linux_tmux.attach_command(request.query['session']),)
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc)) from exc
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=65536)
         try:
             async with access.linux_ssh(manager, endpoint_id) as connection:
-                async with connection.create_process(term_type='xterm-256color', term_size=(100, 30),
+                async with connection.create_process(*command, term_type='xterm-256color', term_size=(100, 30),
                                                      encoding=None) as process:
                     await ws.prepare(request)
 
@@ -465,3 +488,5 @@ def install(app, manager):
     app.router.add_get(base + '/browser/extensions', browser_tools)
     app.router.add_post(base + '/browser/extensions', browser_tools)
     app.router.add_get(base + '/terminal', terminal)
+    app.router.add_put(base + '/terminal/sessions', terminal_sessions)
+    app.router.add_post(base + '/terminal/sessions', terminal_sessions)

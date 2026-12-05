@@ -18,10 +18,12 @@ from pydantic import Field
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import transfers
 from live import install as install_live_stream
+import hermes_bridge
 from control_config import CONTROL, LEGACY_CONTROL, KEYS, ROOT, SERVICE_STATE, STATE, configured_port, legacy_lock, store_port, validate_port
 from setup_media import build_setup_iso
 from vm_manager import VMManager
 import endpoint_access
+import linux_tmux
 import android_access
 import android_apk
 import endpoint_media
@@ -723,9 +725,16 @@ async def vm_template_delete(template_id: str) -> dict:
 
 @export_tool
 async def vm_create(name: str, template_id: str, topology_id: str | None = None,
-                    segment: str | None = None, internet_enabled: bool = False) -> dict:
+                    segment: str | None = None, internet_enabled: bool = False, gpu_enabled: bool = False) -> dict:
     """Create a stopped VM from a template. An optional topology and its segment CIDR attach a NIC."""
-    return await asyncio.to_thread(manager.create_vm, name, template_id, topology_id, segment, internet_enabled)
+    return await asyncio.to_thread(manager.create_vm, name, template_id, topology_id, segment, internet_enabled,
+                                   gpu_enabled)
+
+
+@export_tool
+async def vm_set_gpu(vm_id: str, enabled: bool) -> dict:
+    """Enable or disable the host-configured dedicated PCI GPU for a stopped managed Windows VM."""
+    return await asyncio.to_thread(manager.set_vm_gpu, vm_id, enabled)
 
 
 @export_tool
@@ -780,9 +789,16 @@ async def vm_topology_power(topology_id: str, running: bool) -> dict:
 @export_tool
 async def container_create(name: str, kind: Literal['browser', 'linux', 'android'],
                            topology_id: str | None = None, segment: str | None = None,
-                           internet_enabled: bool = False) -> dict:
+                           internet_enabled: bool = False, gpu_enabled: bool = False) -> dict:
     """Create a Chrome, Linux or Android container entry, optionally connected to a topology CIDR."""
-    return await asyncio.to_thread(manager.create_endpoint, name, kind, topology_id, segment, internet_enabled)
+    return await asyncio.to_thread(manager.create_endpoint, name, kind, topology_id, segment, internet_enabled,
+                                   gpu_enabled)
+
+
+@export_tool
+async def container_set_gpu(endpoint_id: str, enabled: bool) -> dict:
+    """Enable or disable NVIDIA acceleration for a stopped Chrome container."""
+    return await asyncio.to_thread(manager.set_endpoint_gpu, endpoint_id, enabled)
 
 
 @export_tool
@@ -1035,6 +1051,37 @@ async def browser_extension_remove(endpoint_id: str, extension_id: str) -> dict:
 async def linux_exec(endpoint_id: str, command: str, timeout: int = 30) -> dict:
     """Execute a command over SSH in the managed Linux container and return stdout, stderr and exit status."""
     return await endpoint_access.linux_exec(manager, endpoint_id, command, timeout)
+
+
+@export_tool
+async def linux_tmux_sessions(endpoint_id: str) -> dict:
+    """List the Linux endpoint's tmux sessions shared with the Web SSH tabs. Ensure default exists."""
+    return await linux_tmux.sessions(manager, endpoint_id)
+
+
+@export_tool
+async def linux_tmux_create(endpoint_id: str, session: str) -> dict:
+    """Create a detached tmux session visible as a Web SSH tab."""
+    return await linux_tmux.create(manager, endpoint_id, session)
+
+
+@export_tool
+async def linux_tmux_capture(endpoint_id: str, session: str = 'default', lines: int = 200) -> dict:
+    """Read the active tmux pane in the named session, including recent scrollback."""
+    return await linux_tmux.capture(manager, endpoint_id, session, lines)
+
+
+@export_tool
+async def linux_tmux_send(endpoint_id: str, text: str = '', session: str = 'default', enter: bool = False) -> dict:
+    """Paste literal one-line input in the active tmux pane and optionally press Enter."""
+    return await linux_tmux.send(manager, endpoint_id, session, text, enter)
+
+
+@export_tool
+async def hermes_run(prompt: str, vm_ids: list[str] | None = None,
+                     endpoint_ids: list[str] | None = None, timeout_seconds: int = 420) -> dict:
+    """Send a task to the isolated Hermes Agent. Explicitly select each managed VM or container it may access."""
+    return await hermes_bridge.run_task(manager, tools, prompt, vm_ids or [], endpoint_ids or [], timeout_seconds)
 
 
 def stream_target(vm_id, endpoint_id=None, tab_id=None):

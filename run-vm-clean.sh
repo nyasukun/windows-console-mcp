@@ -72,6 +72,21 @@ if [[ ${WINDOWS_MANAGED:-0} == 1 ]]; then
   monitor=(-qmp unix:manage.sock,server=on,wait=off)
 fi
 
+graphics=()
+if [[ -n ${WINDOWS_VFIO_PCI:-} ]]; then
+  graphics=(-vga std -device pcie-root-port,id=gpuport,slot=20,chassis=20)
+  IFS=, read -ra pci_functions <<< "$WINDOWS_VFIO_PCI"
+  for pci_function in "${pci_functions[@]}"; do
+    [[ $pci_function =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || exit 1
+    function_number=${pci_function##*.}
+    if [[ $function_number == 0 ]]; then
+      graphics+=(-device "vfio-pci,host=$pci_function,bus=gpuport,addr=0x0.0,multifunction=on")
+    else
+      graphics+=(-device "vfio-pci,host=$pci_function,bus=gpuport,addr=0x0.$function_number")
+    fi
+  done
+fi
+
 exec qemu-system-x86_64 \
   -name 'Windows 11 clean setup' -machine q35,smm=on,accel=kvm -cpu host \
   -smp "${WINDOWS_VCPUS:-4}" -m "${WINDOWS_RAM_MIB:-8192}M" \
@@ -91,5 +106,6 @@ exec qemu-system-x86_64 \
   -device usb-ehci,id=ehci -device usb-tablet,bus=ehci.0 \
   "${network[@]}" \
   "${spice_options[@]}" \
+  "${graphics[@]}" \
   -object secret,id=vncpass,file=/vm-clean/vnc-password \
   -display none -vnc "$display,password-secret=vncpass" -qmp unix:qmp.sock,server=on,wait=off "${monitor[@]}"

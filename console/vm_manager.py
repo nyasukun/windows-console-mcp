@@ -19,6 +19,7 @@ from pathlib import Path
 
 import legacy_vm
 import endpoint_runtime
+from vfio import vm_gpu_args
 from control_config import ROOT, STATE, legacy_lock
 from network.addressing import reserved_addresses
 from qmp import Monitor
@@ -382,9 +383,11 @@ class VMManager:
                 raise ValueError('トポロジ内のセグメントを指定してください')
         return dict(topology_id=topology_id, segment=segment)
 
-    def create_vm(self, name, template_id, topology_id=None, segment=None, internet_enabled=False):
+    def create_vm(self, name, template_id, topology_id=None, segment=None, internet_enabled=False, gpu_enabled=False):
         if type(internet_enabled) is not bool or (internet_enabled and topology_id is not None):
             raise ValueError('個別NATはトポロジーに接続しないVMで設定してください')
+        if type(gpu_enabled) is not bool:
+            raise ValueError('GPUの有効・無効を指定してください')
         with self.edit() as inv:
             template = inv['templates'][template_id]
             self.iso(template['image_id'])
@@ -395,8 +398,30 @@ class VMManager:
                                          **self.attachment(inv, topology_id, segment))
             if internet_enabled:
                 vm['internet_enabled'] = True
+            if gpu_enabled:
+                vm['gpu_enabled'] = True
             self.save(inv)
             return dict(vm, status='stopped')
+
+    def set_vm_gpu(self, vm_id, enabled):
+        return self.set_gpu('vms', vm_id, enabled)
+
+    def set_endpoint_gpu(self, endpoint_id, enabled):
+        return self.set_gpu('endpoints', endpoint_id, enabled)
+
+    def set_gpu(self, resource, ident, enabled):
+        if type(enabled) is not bool:
+            raise ValueError('GPUの有効・無効を指定してください')
+        with self.edit() as inv:
+            item = inv[resource][ident]
+            if item.get('legacy_container') or item.get('kind', 'windows') not in ('windows', 'browser'):
+                raise ValueError('GPU設定は管理下で作成したWindows VMとChromeで変更できます')
+            if item.get('deleting'):
+                raise Conflict('VMの削除が進行中です')
+            self.require_stopped(self.member_name(item), self.statuses())
+            item['gpu_enabled'] = enabled
+            self.save(inv)
+            return dict(item, status='stopped')
 
     def set_vm_network(self, vm_id, topology_id=None, segment=None):
         with self.edit() as inv:
@@ -465,15 +490,19 @@ class VMManager:
                 return dict(attachment, address=str(address))
         raise Conflict('このセグメントにコンテナ用の空きIPアドレスがありません')
 
-    def create_endpoint(self, name, kind, topology_id=None, segment=None, internet_enabled=False):
+    def create_endpoint(self, name, kind, topology_id=None, segment=None, internet_enabled=False, gpu_enabled=False):
         if kind not in ('browser', 'linux', 'android'):
             raise ValueError('コンテナの種類を指定してください')
         if type(internet_enabled) is not bool or (internet_enabled and topology_id is not None):
             raise ValueError('個別NATはトポロジーに接続しないコンテナで設定してください')
+        if type(gpu_enabled) is not bool or (gpu_enabled and kind != 'browser'):
+            raise ValueError('GPU設定はChromeで変更できます')
         with self.edit() as inv:
             ident = uuid.uuid4().hex[:12]
             item = dict(id=ident, name=named(name), kind=kind, internet_enabled=internet_enabled,
                         **self.endpoint_attachment(inv, topology_id, segment))
+            if gpu_enabled:
+                item['gpu_enabled'] = True
             inv['endpoints'][ident] = item
             self.save(inv)
             return dict(item, status='stopped')
@@ -577,10 +606,11 @@ class VMManager:
                 resolv.write_text(f'nameserver {resolver}\n' if resolver else '')
             socket_path.unlink(missing_ok=True)
             for part in ('pulse.sock', 'camera.sock', 'camera-front.sock', 'camera-back.sock',
-                         'speaker.sock', 'microphone.sock'):
+                         'speaker.sock', 'microphone.sock', endpoint_runtime.CHROME_GPU_READY):
                 (socket_path.parent / part).unlink(missing_ok=True)
             if (name not in statuses or statuses[name] == 'dead'
                     or endpoint_runtime.image_needs_upgrade(self, item, name)
+                    or endpoint_runtime.gpu_needs_update(self, item, name)
                     or endpoint_runtime.android_dns_needs_update(self, item, name)
                     or endpoint_runtime.camera_needs_update(self, item, name)):
                 if name in statuses:
@@ -595,7 +625,8 @@ class VMManager:
             try:
                 if topology:
                     endpoint_runtime.attach(self, item, topology, router)
-                self.wait_container(name, lambda: endpoint_runtime.service_ready(socket_path, item['kind']),
+                self.wait_container(name, lambda: endpoint_runtime.service_ready(
+                    socket_path, item['kind'], item.get('gpu_enabled', False)),
                                     75 if item['kind'] == 'android' else 20)
             except BaseException:
                 with suppress(RuntimeError, OSError, subprocess.TimeoutExpired):
@@ -861,6 +892,11 @@ class VMManager:
                 self.wait_container(name, qmp_ready, 20)
                 return dict(vm, status='running')
             self.require_stopped(name, statuses)
+            gpu = vm_gpu_args() if vm.get('gpu_enabled') else []
+            if gpu and any(peer.get('gpu_enabled') and
+                           statuses.get(self.vm_container(peer)) not in STOPPED
+                           for peer in inv['vms'].values() if peer['id'] != vm_id):
+                raise Conflict('別のVMが専用GPUを使用しています')
             if name in statuses:
                 self.docker('container', 'rm', name)
                 statuses.pop(name)
@@ -892,7 +928,7 @@ class VMManager:
                 network = ['--network', 'container:' + router, '--device', '/dev/net/tun',
                            '-e', f'WINDOWS_TAP={tap}', '-e', f'WINDOWS_MAC={mac}']
 
-            self.docker('run', '-d', '--name', name, '--label', self.label, *network,
+            self.docker('run', '-d', '--name', name, '--label', self.label, *network, *gpu,
                         '--user', f'{os.getuid()}:{os.getgid()}',
                         '--group-add', str(Path('/dev/kvm').stat().st_gid),
                         '--device', '/dev/kvm', '--cap-drop', 'ALL',

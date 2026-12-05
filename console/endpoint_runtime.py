@@ -13,8 +13,12 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 ANDROID_CAMERA_FACES = ('back', 'front')
+CHROME_GPU_LABEL = 'windows-console.browser-gpu'
+CHROME_GPU_READY = 'browser-gpu.ready'
 
-def service_ready(path, kind):
+def service_ready(path, kind, gpu_enabled=False):
+    if kind == 'browser' and gpu_enabled and not (path.parent / CHROME_GPU_READY).is_file():
+        return False
     try:
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(1)
@@ -61,14 +65,35 @@ def remove_android_volumes(manager, endpoint_id):
             manager.docker('volume', 'rm', volume)
 
 
-def android_hardware():
+def nvidia_hardware(kind):
     hardware = Path(__file__).resolve().parents[1] / 'containers/android-nvidia/hardware.py'
-    result = subprocess.run([sys.executable, str(hardware), '--gpu',
-                             os.environ.get('WINDOWS_ANDROID_GPU', '0')],
+    arguments = ['--gpu', os.environ.get(f'WINDOWS_{kind.upper()}_GPU', '0')]
+    if kind == 'browser':
+        arguments.append('--chrome')
+    result = subprocess.run([sys.executable, str(hardware), *arguments],
                             capture_output=True, text=True, timeout=15)
     if result.returncode:
         raise RuntimeError(result.stderr.strip())
     return json.loads(result.stdout)
+
+
+def android_hardware():
+    return nvidia_hardware('android')
+
+
+def browser_gpu_key():
+    selector = os.environ.get('WINDOWS_BROWSER_GPU', '0')
+    version = Path('/sys/module/nvidia/version')
+    return selector + '@' + (version.read_text().strip() if version.is_file() else '')
+
+
+def gpu_needs_update(manager, item, name):
+    if item['kind'] != 'browser':
+        return False
+    value = manager.docker('container', 'inspect', '--format',
+                           '{{index .Config.Labels "' + CHROME_GPU_LABEL + '"}}', name)
+    expected = browser_gpu_key() if item.get('gpu_enabled') else ''
+    return value != expected
 
 
 def image_needs_upgrade(manager, item, name):
@@ -182,6 +207,13 @@ def container_spec(manager, item, directory):
         spec.update(user=f'{uid}:{gid}', cap_drop=['ALL'], mem_limit='2g')
         spec['environment']['PULSE_SERVER'] = 'unix:/endpoint/socket/pulse.sock'
         mount('home', '/endpoint/home')
+        if item.get('gpu_enabled'):
+            hardware = nvidia_hardware('browser')
+            spec['devices'] = hardware['devices']
+            spec['group_add'] = hardware['group_add']
+            spec['volumes'] += hardware['volumes']
+            spec['environment'].update(hardware['environment'], ENDPOINT_CHROME_GPU='1')
+            spec['labels'][CHROME_GPU_LABEL] = browser_gpu_key()
     elif kind == 'android':
         if dns := android_dns(item):
             spec['dns'] = dns
@@ -232,9 +264,11 @@ def create_container(manager, item, directory):
         project_id = f'wc-{manager.scope}-{item["id"]}'
         render_container(manager, item, directory, ['compose', '-p', project_id], spec)
         return
-    args = ['container', 'create', '--name', spec['container_name'], '--label', manager.label,
+    args = ['container', 'create', '--name', spec['container_name'],
             '--network', spec['network_mode'], '--init', '--security-opt', spec['security_opt'][0],
             '--pids-limit', str(spec['pids_limit'])]
+    for name, value in spec['labels'].items():
+        args += ['--label', f'{name}={value}']
     for name, value in spec['environment'].items():
         args += ['-e', f'{name}={value}']
     for cap in spec['cap_drop']:

@@ -41,6 +41,16 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:6083/a
 
 シンボリックリンクの名前をすでに使っている場合は、`readlink` でリンク先を確認します。ログアウト後もサービスを起動し続ける必要がある場合は、ホスト管理者にユーザーの linger を有効化してもらいます。
 
+### Hermes Agent を導入する
+
+任意のインストール手順です。Web/MCPを実行するユーザーで次を実行し、OpenAI または OpenRouter、ツール呼び出しに対応したモデルID、APIキーを入力します。セットアップではバージョン固定の Hermes イメージをダウンロードします。APIキーは非表示で入力します。
+
+```sh
+./console/hermes/setup.sh
+```
+
+設定後は Windows Console の MCP に接続し、`hermes_run` を呼び出します。対象機器のIDを `vm_ids` または `endpoint_ids` に指定します。権限の範囲、修正の受け取り方、キーの更新手順は [Hermes Agent の運用](hermes.md) にあります。
+
 ### Chrome で開く
 
 Ubuntu ホストで Chrome を使う場合は [VM 管理](http://127.0.0.1:6083/vms/) を開きます。別端末からは次の SSH トンネルを開いている間、同じローカル URL を使います。`vm-host` を自分の SSH ホスト名に置き換えてください。

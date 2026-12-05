@@ -1,6 +1,7 @@
 # Chrome・Android・LinuxコンテナとトポロジーDNS
 
 AndroidとNVIDIA GPUを使う場合は、[Docker-Androidの起動ガイド](android-nvidia.md)を参照してください。
+Chrome と Windows VM の GPU は [GPU の設定](gpu.md)を参照してください。
 
 Chromeコンテナはリモートブラウザー、Androidコンテナは端末画面、LinuxコンテナはWeb SSH端末を開けます。3種類ともWindows VMと同じトポロジーに接続でき、起動、停止、接続先の変更、削除をWebまたはMCPから操作できます。
 
@@ -35,6 +36,12 @@ Windows、Chrome、Android、Linuxでは、一覧の「起動して開く」か�
 「管理用サービス」ではWindows VMごとのファイル転送リレーを確認できます。トポロジーのルーター、DNS、透過プロキシと同様に、個別の移動や削除はできません。リレーは転送時に起動します。
 
 リモートChromeのページは管理画面の表示領域に合わせて再レイアウトされます。上限は幅3840、高さ2160 CSSピクセルです。
+
+### Linux SSH の tmux タブ
+
+Linux のSSHコンソールを開くと `default` セッションに接続します。「新しいセッション」で独立した tmux セッションを作り、タブで移動します。タブを移動したりブラウザを閉じたりしても、同じコンテナが稼働中ならシェルや実行中の処理が残ります。たとえば `Ctrl-b c` でウィンドウを作り、`Ctrl-b %` でペインを左右に分割できます。コンテナ停止時には tmux のプロセスも終了します。
+
+既存の Linux コンテナに tmux がない場合は、従来のSSH画面に接続します。稼働中のコンテナのパッケージ管理で tmux を追加するか、新しい Linux イメージを使って Compose をビルドし直してください。自分で作るセッション名には英数字、アンダースコア、ハイフンなどを使用できます。
 
 停止と再起動ではLinuxのファイルとインストール済みパッケージ、Chromeのプロファイルを保持します。「削除」でコンテナのデータも消えます。Chromeは専用のユーザープロファイルを持ち、画面を転送します。実行時はChrome内蔵のサンドボックスを無効にし、Docker側で非root、権限の削減、他のコンテナから分離したネットワーク名前空間を使用します。LinuxのSSHとChromeの制御ポートはコンテナ内部のループバックにあり、ホストにTCPポートを公開しません。
 
@@ -162,6 +169,7 @@ DNSの変更対象はIPv4のAレコードです。ポートはURLで指定しま
 | 拡張機能の一覧・追加・削除 | `browser_extensions`、`browser_extension_install`、`browser_extension_remove`。ZIPはBase64で渡し、既存IDを指定するとソースを置換 |
 | 拡張機能の修正・検証 | `browser_extension_source` でファイルの一覧と内容を確認し、`browser_extension_edit` で更新。 `browser_extension_activate` で指定タブ上のアクションを実行 |
 | Linuxでコマンドを実行 | `linux_exec(endpoint_id, command, timeout)`。SSH経由で標準出力・標準エラー・終了コードを取得 |
+| Linuxのtmuxタブを操作 | `linux_tmux_sessions` で一覧、`linux_tmux_create` で作成、`linux_tmux_capture` でアクティブペインを取得、`linux_tmux_send` で文字を入力。Webと同じセッションを操作します |
 | DNSと電源 | `vm_topology_dns_save(topology_id, records)`、`vm_topology_power(topology_id, running)` |
 
 DNS保存の例です。`records: null` でDNSを無効にできます。

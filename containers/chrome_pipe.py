@@ -13,6 +13,7 @@ COMMANDS = {'Extensions.getExtensions', 'Extensions.loadUnpacked',
             'Extensions.uninstall', 'Extensions.triggerAction'}
 ROOT = Path('/endpoint/home/extensions')
 SOCKET = Path('/endpoint/socket/ext.sock')
+GPU_READY = SOCKET.with_name('browser-gpu.ready')
 
 
 def saved_extensions():
@@ -35,6 +36,11 @@ async def main():
     saved = saved_extensions()
     parent, child = socket.socketpair()
     command = sys.argv[1:]
+    gpu_enabled = os.environ.get('ENDPOINT_CHROME_GPU') == '1'
+    if gpu_enabled:
+        command[1:1] = ['--enable-gpu', '--ozone-platform=headless', '--use-gl=angle', '--use-angle=vulkan',
+                         '--enable-features=Vulkan', '--disable-vulkan-surface',
+                         '--disable-software-rasterizer']
     try:
         pid = os.posix_spawnp(command[0], command, os.environ, file_actions=[
             (os.POSIX_SPAWN_DUP2, child.fileno(), 3), (os.POSIX_SPAWN_DUP2, child.fileno(), 4),
@@ -78,6 +84,19 @@ async def main():
                     result = json.loads((await chrome.readuntil(b'\0'))[:-1])
                     if result.get('id') == sequence:
                         return result
+
+        if gpu_enabled:
+            async with asyncio.timeout(12):
+                for _ in range(30):
+                    info = await execute('SystemInfo.getInfo', {})
+                    renderer = info.get('result', {}).get('gpu', {}).get('auxAttributes', {}).get('glRenderer', '')
+                    if 'NVIDIA' in renderer and 'SwiftShader' not in renderer:
+                        break
+                    await asyncio.sleep(.2)
+                else:
+                    raise RuntimeError(f'NVIDIA Chrome renderer unavailable: {renderer!r}')
+                print(f'Chrome GPU renderer: {renderer}', flush=True)
+                GPU_READY.touch()
 
         async def reply(writer, result):
             writer.write(json.dumps(result).encode() + b'\n')
@@ -163,6 +182,8 @@ async def main():
             return os.waitstatus_to_exitcode(status)
     finally:
         SOCKET.unlink(missing_ok=True)
+        if gpu_enabled:
+            GPU_READY.unlink(missing_ok=True)
         if force_stop is not None:
             force_stop.cancel()
         if not wait.done():

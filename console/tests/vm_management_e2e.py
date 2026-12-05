@@ -19,6 +19,7 @@ from playwright.async_api import async_playwright, expect
 CONSOLE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CONSOLE))
 import server
+from vfio import vm_gpu_args
 from vm_manager import VMManager
 
 
@@ -31,7 +32,8 @@ class ManagementE2E(unittest.IsolatedAsyncioTestCase):
         iso = os.getenv('WINDOWS_E2E_ISO')
         self.image_id = 'Windows, 日本語.iso'
         self.manager = VMManager(state=root / 'state', media=media, legacy_state=legacy)
-        if iso and self._testMethodName in ('test_real_vm_lifecycle', 'test_fresh_standalone_vm_nat',
+        if iso and self._testMethodName in ('test_real_vm_lifecycle', 'test_real_vm_gpu_passthrough',
+                                          'test_fresh_standalone_vm_nat',
                                           'test_force_delete_after_shutdown_failure'):
             # Point the catalog at the existing ISO without copying a multi-GiB installer.
             original = Path(iso).resolve(strict=True)
@@ -289,6 +291,44 @@ class ManagementE2E(unittest.IsolatedAsyncioTestCase):
         await expect(row).to_have_count(0, timeout=20000)
         self.assertFalse(self.manager.vm_dir(vm['id']).exists())
         self.assertFalse((await self.call('vm_inventory'))['vms'])
+
+    @unittest.skipUnless(os.getenv('WINDOWS_E2E_ISO') and os.getenv('WINDOWS_VM_GPU_E2E') == '1',
+                         'set WINDOWS_E2E_ISO and opt in with WINDOWS_VM_GPU_E2E=1 on a dedicated VFIO host')
+    async def test_real_vm_gpu_passthrough(self):
+        # Fail before creating a VM if the configured card is still claimed by the host.
+        vm_gpu_args()
+        gpu = Path('/sys/bus/pci/devices') / os.environ['WINDOWS_VM_GPU_PCI'].lower()
+        expected = (int((gpu / 'vendor').read_text(), 16), int((gpu / 'device').read_text(), 16))
+        await self.make_template()
+        template = (await self.call('vm_inventory'))['templates'][0]
+        vm = await self.call('vm_create', name='GPU E2E', template_id=template['id'])
+        vm_id = vm['id']
+        row = self.page.get_by_role('row', name='GPU E2E', exact=False)
+        await self.page.locator('#refresh').click()
+        await row.get_by_role('button', name='GPU設定').click()
+        editor = self.page.get_by_role('dialog')
+        await editor.get_by_label('ホストの専用GPUを割り当てる').check()
+        await editor.get_by_role('button', name='保存').click()
+        await expect(editor).not_to_be_visible()
+        self.assertTrue((await self.call('vm_inventory'))['vms'][0]['gpu_enabled'])
+        await self.call('vm_start', vm_id=vm_id)
+
+        def devices(buses):
+            for bus in buses:
+                for device in bus['devices']:
+                    yield device
+                    if bridge := device.get('pci_bridge'):
+                        yield from devices([bridge])
+
+        pci = await asyncio.to_thread(self.manager.monitor_command, vm_id, 'query-pci')
+        self.assertIn(expected, {(device['id']['vendor'], device['id']['device']) for device in devices(pci)})
+        await self.page.goto(self.base + f'/vms/{vm_id}/console/')
+        await expect(self.page.locator('#display canvas')).to_be_visible(timeout=20000)
+        await self.call('vm_stop', vm_id=vm_id, force=True)
+        await self.call('vm_set_gpu', vm_id=vm_id, enabled=False)
+        await self.call('vm_start', vm_id=vm_id)
+        pci = await asyncio.to_thread(self.manager.monitor_command, vm_id, 'query-pci')
+        self.assertNotIn(expected, {(device['id']['vendor'], device['id']['device']) for device in devices(pci)})
 
     async def test_topology_graph_builds_and_moves_connections(self):
         await self.make_template()

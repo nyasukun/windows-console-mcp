@@ -36,6 +36,7 @@ from pydantic import AnyUrl
 CONSOLE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CONSOLE))
 import endpoint_access
+import endpoint_runtime
 import server
 from qmp import Monitor
 from vm_manager import VMManager
@@ -283,6 +284,78 @@ class ContainerE2E(unittest.IsolatedAsyncioTestCase):
             await expect(card).to_be_focused()
         names = {tool.name for tool in (await self.mcp.list_tools()).tools}
         self.assertTrue({'vm_logs', 'container_logs'} <= names)
+
+    async def test_terminal_tmux_tabs_share_mcp_sessions(self):
+        item = await self.tool('container_create', name='tmux fixture', kind='linux')
+        endpoint_id = item['id']
+        await self.tool('container_start', endpoint_id=endpoint_id)
+        page = self.page
+        await page.goto(self.base + f'/endpoints/{endpoint_id}/console/')
+        default = page.get_by_role('tab', name='default', exact=True)
+        await expect(default).to_have_attribute('aria-selected', 'true')
+        await expect(page.locator('#status')).to_have_text('SSH 接続済み')
+        await page.keyboard.type("export TMUX_TAB_TEST=retained")
+        await page.keyboard.press('Enter')
+        await page.get_by_role('button', name='新しいセッション').click()
+        second = page.get_by_role('tab', name='session-1')
+        await expect(second).to_have_attribute('aria-selected', 'true')
+        await expect(page.locator('#status')).to_have_text('SSH 接続済み')
+        await page.keyboard.press('Control+b')
+        await page.keyboard.press('c')
+        for _ in range(15):
+            windows = await self.tool('linux_exec', endpoint_id=endpoint_id,
+                                      command="tmux list-windows -t '=session-1' -F '#{window_index}'")
+            if len(windows['stdout'].splitlines()) == 2:
+                break
+            await asyncio.sleep(.15)
+        self.assertEqual(windows['stdout'].splitlines(), ['0', '1'])
+        await default.click()
+        await expect(default).to_have_attribute('aria-selected', 'true')
+        await second.click()
+        await expect(second).to_have_attribute('aria-selected', 'true')
+        sessions = await self.tool('linux_tmux_sessions', endpoint_id=endpoint_id)
+        self.assertEqual(sessions['sessions'], ['default', 'session-1'])
+        self.assertTrue(sessions['available'])
+        await self.tool('linux_tmux_create', endpoint_id=endpoint_id, session='agent')
+        await page.reload()
+        await expect(page.get_by_role('tab', name='agent')).to_be_visible()
+        await expect(default).to_have_attribute('aria-selected', 'true')
+        await expect(page.locator('#status')).to_have_text('SSH 接続済み')
+        await self.tool('linux_tmux_send', endpoint_id=endpoint_id, session='default',
+                        text='printf "state-%s\\n" "$TMUX_TAB_TEST"', enter=True)
+        for _ in range(20):
+            screen = await self.tool('linux_tmux_capture', endpoint_id=endpoint_id, session='default')
+            if 'state-retained' in screen['text']:
+                break
+            await asyncio.sleep(.15)
+        self.assertIn('state-retained', screen['text'])
+
+    @unittest.skipUnless(os.getenv('WINDOWS_CHROME_GPU_E2E') == '1', 'requires an NVIDIA GPU and drivers')
+    async def test_chrome_nvidia_webgl_and_console(self):
+        item = await self.tool('container_create', name='NVIDIA Chrome fixture', kind='browser', gpu_enabled=True)
+        endpoint_id = item['id']
+        await self.page.goto(self.base + '/vms/')
+        card = self.card(item['name'])
+        await expect(card.get_by_text('NVIDIA GPUを使用')).to_be_visible()
+        hardware = os.getenv('WINDOWS_CHROME_GPU_E2E_HARDWARE_JSON')
+        if hardware:
+            self.enterContext(patch.object(endpoint_runtime, 'nvidia_hardware',
+                                           return_value=json.loads(Path(hardware).read_text())))
+        await card.get_by_role('button', name='起動して開く').click()
+        try:
+            await self.page.wait_for_url(self.base + f'/endpoints/{endpoint_id}/console/', timeout=30000)
+        except PlaywrightError:
+            self.fail(await self.tool('container_logs', endpoint_id=endpoint_id, lines=60))
+        tab = (await self.tool('browser_tabs', endpoint_id=endpoint_id))[0]
+        data = await self.tool('browser_devtools', endpoint_id=endpoint_id, tab_id=tab['id'],
+                               method='Runtime.evaluate', params={'expression': """(() => {
+            const gl = document.createElement('canvas').getContext('webgl2');
+            const ext = gl?.getExtension('WEBGL_debug_renderer_info');
+            return ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+        })()"""})
+        self.assertIn('NVIDIA', data['result']['value'])
+        self.assertNotIn('SwiftShader', data['result']['value'])
+        await expect(self.page.locator('#page-frame')).to_be_visible()
 
     async def test_startup_logs_follow_until_ssh_is_ready(self):
         item = await self.connect_ui('Slow SSH fixture', 'linux')

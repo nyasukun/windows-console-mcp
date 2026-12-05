@@ -16,6 +16,11 @@
 </head>
 <body>
   <header class="session-header"><strong data-session-name>Linux SSH</strong><span id="status" role="status">接続中</span><div data-session-controls role="group" aria-label="共通のコンソール操作"></div></header>
+  <div id="terminal-tabs" class="tabs-bar" hidden>
+    <div id="tabs" role="tablist" aria-label="tmux セッション"></div>
+    <button type="button" id="new-session">新しいセッション</button>
+    <span id="session-error" role="alert"></span>
+  </div>
   <main id="terminal" aria-label="Linux SSH端末">
     <div id="startup-log" class="startup-log-panel" hidden></div>
   </main>
