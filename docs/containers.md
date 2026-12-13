@@ -1,7 +1,7 @@
 # Chrome・Android・LinuxコンテナとトポロジーDNS
 
 AndroidとNVIDIA GPUを使う場合は、[Docker-Androidの起動ガイド](android-nvidia.md)を参照してください。
-Chrome と Windows VM の GPU は [GPU の設定](gpu.md)を参照してください。
+Chrome の GPU は [GPU の設定](gpu.md)を参照してください。
 
 Chromeコンテナはリモートブラウザー、Androidコンテナは端末画面、LinuxコンテナはWeb SSH端末を開けます。3種類ともWindows VMと同じトポロジーに接続でき、起動、停止、接続先の変更、削除をWebまたはMCPから操作できます。
 

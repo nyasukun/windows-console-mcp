@@ -16,8 +16,8 @@ DEFAULT_PORT = 6083
 
 
 @contextmanager
-def legacy_lock(state):
-    with (state / 'console-management.lock').open('a') as file:
+def legacy_lock(state, *, filename='console-management.lock'):
+    with (state / filename).open('a') as file:
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:

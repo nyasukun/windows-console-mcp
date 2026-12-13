@@ -79,25 +79,12 @@ def nvidia_hardware(kind):
     return json.loads(result.stdout)
 
 
-def android_hardware():
-    return nvidia_hardware('android')
-
-
 def browser_gpu_key():
     selector = os.environ.get('WINDOWS_BROWSER_GPU', '0')
     version = Path('/sys/module/nvidia/version')
     key = selector + '@' + (version.read_text().strip() if version.is_file() else '')
     fallback = os.environ.get('WINDOWS_BROWSER_NVIDIA_FALLBACK_DIR', '')
     return key + '@' + fallback if fallback else key
-
-
-def gpu_needs_update(manager, item, name):
-    if item['kind'] != 'browser':
-        return False
-    value = manager.docker('container', 'inspect', '--format',
-                           '{{index .Config.Labels "' + CHROME_GPU_LABEL + '"}}', name)
-    expected = browser_gpu_key() if item.get('gpu_enabled') else ''
-    return value != expected
 
 
 def image_needs_upgrade(manager, item, name):
@@ -159,34 +146,39 @@ def camera_devices(manager, endpoint_id, kind):
     return available
 
 
-def camera_needs_update(manager, item, name):
-    kind = item['kind']
-    if kind not in ('browser', 'android'):
-        return False
-    desired = camera_devices(manager, item['id'], kind)
-    devices = json.loads(manager.docker('container', 'inspect', '--format', '{{json .HostConfig.Devices}}', name))
-    attached = {entry['PathInContainer']: entry['PathOnHost'] for entry in devices or []
-                if entry['PathInContainer'] in ('/dev/video0', '/dev/video1')}
-    if attached != {f'/dev/video{index}': device for index, device in enumerate(desired.values())}:
-        return True
-    if kind == 'android' and desired:
-        env = json.loads(manager.docker('container', 'inspect', '--format', '{{json .Config.Env}}', name))
-        return ('ENDPOINT_CAMERA_LENSES=' + ','.join(desired)) not in env
-    return False
-
-
 def android_dns(item):
     return [str(ipaddress.IPv4Network(item['segment'])[1])] if item['topology_id'] else []
 
 
-def android_dns_needs_update(manager, item, name):
-    if item['kind'] != 'android':
-        return False
-    current = manager.docker('container', 'inspect', '--format',
-        '{{json .HostConfig.Dns}}{{println}}{{range .Mounts}}{{if eq .Destination "/etc/resolv.conf"}}bind{{end}}{{end}}',
-        name)
-    dns, _, binding = current.partition('\n')
-    return binding == 'bind' or (json.loads(dns) or []) != android_dns(item)
+def needs_update(manager, item, spec, current):
+    if image_needs_upgrade(manager, item, spec['container_name']):
+        return True
+    config, host = current['Config'], current['HostConfig']
+    if item['kind'] == 'browser':
+        labels = config.get('Labels') or {}
+        if labels.get(CHROME_GPU_LABEL, '') != spec['labels'].get(CHROME_GPU_LABEL, ''):
+            return True
+    elif ((host.get('Dns') or []) != spec.get('dns', [])
+          or any(m['Destination'] == '/etc/resolv.conf' for m in current['Mounts'])):
+        return True
+
+    # DRM numbers can move between GPUs after a reboot. Compare actual mappings
+    # to the selected PCI device even if every old path still exists.
+    devices = {d['PathOnHost'] + ':' + d['PathInContainer'] for d in host.get('Devices') or []}
+    if devices != set(spec.get('devices', [])):
+        return True
+    if set(host.get('GroupAdd') or []) != set(spec.get('group_add', [])):
+        return True
+    env = dict(entry.split('=', 1) for entry in config.get('Env') or [] if '=' in entry)
+    for key in ('ANDROID_NVIDIA_BUS_ID', 'ENDPOINT_CAMERA_LENSES'):
+        if env.get(key) != spec['environment'].get(key):
+            return True
+
+    # Host driver upgrades also change the versioned library bind sources.
+    prefix = ('/opt/android-nvidia/', '/opt/windows-nvidia/')
+    mounted = {(m['Source'], m['Destination']) for m in current['Mounts'] if m['Destination'].startswith(prefix)}
+    desired = {(m['source'], m['target']) for m in spec['volumes'] if m['target'].startswith(prefix)}
+    return mounted != desired
 
 
 def container_spec(manager, item, directory):
@@ -221,7 +213,7 @@ def container_spec(manager, item, directory):
     elif kind == 'android':
         if dns := android_dns(item):
             spec['dns'] = dns
-        hardware = android_hardware()
+        hardware = nvidia_hardware('android')
         spec['environment'].update(hardware['environment'])
         spec['environment'].update(ANDROID_MANAGED='1', EMULATOR_DEVICE='Samsung Galaxy S10',
                                    EMULATOR_GPU='host', USER_BEHAVIOR_ANALYTICS='false', WEB_VNC='false',
@@ -233,7 +225,6 @@ def container_spec(manager, item, directory):
         spec.update(devices=['/dev/kvm:/dev/kvm', *hardware['devices']], group_add=hardware['group_add'],
                     tmpfs=['/tmp:mode=1777,exec'], shm_size='512m', stop_grace_period='30s')
     else:
-        prepare_ssh(directory / 'ssh')
         spec['cap_drop'] = ['NET_RAW']
         mount('home', '/root')
         for name in ('server', 'client.pub', 'sshd_config'):
@@ -251,7 +242,6 @@ def container_spec(manager, item, directory):
             if len(cameras) == 2:
                 # Emulator 37.3 registers one camera in webcam mode. Its environment
                 # camera also accepts a live V4L2 device and can run alongside it.
-                (directory / 'camera-environment.ini').write_text('version = 1\nscene.mode = webcam:/dev/video1\n')
                 mount('camera-environment.ini', '/home/androidusr/emulator/environment.ini', True)
                 camera_args = ' -camera-back webcam0 -camera-front environment'
             else:
@@ -260,12 +250,37 @@ def container_spec(manager, item, directory):
     return spec
 
 
-def create_container(manager, item, directory):
+def reuse_custom_settings(spec, current):
+    # A hardware refresh must not build or apply an unfinished Compose edit.
+    config, host = current['Config'], current['HostConfig']
+    spec.update(image=current['Image'], pull_policy='never', command=config.get('Cmd'))
+    if host.get('NanoCpus'):
+        spec['cpus'] = host['NanoCpus'] / 1_000_000_000
+    if host.get('Memory'):
+        spec['mem_limit'] = host['Memory']
+    managed = {'ENDPOINT_VIRTUAL_CAMERA', 'ENDPOINT_CAMERA_LENSES'}
+    if (config.get('Labels') or {}).get(CHROME_GPU_LABEL):
+        managed.update(('ENDPOINT_CHROME_GPU', 'LD_LIBRARY_PATH', 'EGL_PLATFORM',
+                        'VK_DRIVER_FILES', '__EGL_VENDOR_LIBRARY_FILENAMES'))
+    for entry in config.get('Env') or []:
+        key, _, value = entry.partition('=')
+        if key not in managed:
+            spec['environment'].setdefault(key, value)
+
+
+def create_container(manager, item, directory, spec, project_id, current=None):
     from vm_manager import bind_mount
 
-    spec = container_spec(manager, item, directory)
-    if item['kind'] == 'android':
-        project_id = f'wc-{manager.scope}-{item["id"]}'
+    if item['kind'] == 'linux':
+        prepare_ssh(directory / 'ssh')
+    if spec['environment'].get('ENDPOINT_CAMERA_LENSES') == 'back,front':
+        (directory / 'camera-environment.ini').write_text('version = 1\nscene.mode = webcam:/dev/video1\n')
+    if item.get('customized'):
+        if current is None:
+            compose_container(manager, item, directory, spec, project_id)
+            return
+        reuse_custom_settings(spec, current)
+    if item['kind'] == 'android' or item.get('customized'):
         render_container(manager, item, directory, ['compose', '-p', project_id], spec)
         return
     args = ['container', 'create', '--name', spec['container_name'],
@@ -301,7 +316,7 @@ def prepare_project(item, directory):
     return {'compose': str(project / 'compose.yaml'), 'dockerfile': str(project / 'Dockerfile')}
 
 
-def compose_container(manager, item, directory, name, project_id):
+def compose_container(manager, item, directory, spec, project_id):
     project = directory / 'project'
     arguments = ['compose', '--project-directory', str(project), '-p', project_id]
     raw = manager.docker(*arguments, '-f', str(project / 'compose.yaml'), 'config', '--format', 'json')
@@ -316,7 +331,6 @@ def compose_container(manager, item, directory, name, project_id):
     supported = {'build', 'image', 'environment', 'command', 'cpus', 'mem_limit', 'networks'}
     if set(authored) - supported or set(authored.get('networks', {})) - {'default'}:
         raise ValueError('Composeで編集できる項目はbuild、image、environment、command、cpus、mem_limitです')
-    spec = container_spec(manager, item, directory)
     if not (authored.get('build') or authored.get('image')):
         raise ValueError('Composeにbuildまたはimageを指定してください')
     if build := authored.get('build'):
@@ -328,7 +342,6 @@ def compose_container(manager, item, directory, name, project_id):
             raise ValueError('ビルド元とDockerfileは編集用ディレクトリ内に置いてください')
         spec['build'] = build
     spec['image'] = authored.get('image') or manager.endpoint_name(item['id']) + ':custom'
-    spec['container_name'] = name
     environment = authored.get('environment', {})
     if set(environment) & (set(spec['environment']) | {'HOME'}):
         raise ValueError('コンソール接続用の環境変数は管理側で設定します')

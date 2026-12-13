@@ -19,11 +19,10 @@ from pathlib import Path
 
 import legacy_vm
 import endpoint_runtime
-from vfio import vm_gpu_args
 from control_config import ROOT, STATE, legacy_lock
 from network.addressing import reserved_addresses
 from qmp import Monitor
-from setup_media import build_setup_iso
+from setup_media import build_setup_iso, validate_username
 from transfer_http import install_relay
 
 PROJECT = ROOT.parent
@@ -35,6 +34,11 @@ DNS_UNSET = object()
 
 class Conflict(RuntimeError):
     pass
+
+
+def template_fingerprint(template):
+    data = json.dumps(template, sort_keys=True, separators=(',', ':')).encode()
+    return hashlib.sha256(data).hexdigest()
 
 
 def named(value):
@@ -117,6 +121,8 @@ class VMManager:
         except FileNotFoundError:
             inventory = {key: {} for key in ('templates', 'vms', 'topologies')}
         inventory.setdefault('endpoints', {})
+        for vm in inventory['vms'].values():
+            vm.pop('gpu_enabled', None)
         return inventory
 
     def save(self, inventory):
@@ -383,12 +389,15 @@ class VMManager:
                 raise ValueError('トポロジ内のセグメントを指定してください')
         return dict(topology_id=topology_id, segment=segment)
 
-    def create_vm(self, name, template_id, topology_id=None, segment=None, internet_enabled=False, gpu_enabled=False):
+    def create_vm(self, name, template_id, topology_id=None, segment=None, internet_enabled=False,
+                  username=None, template_revision=None):
         if type(internet_enabled) is not bool or (internet_enabled and topology_id is not None):
             raise ValueError('個別NATはトポロジーに接続しないVMで設定してください')
-        if type(gpu_enabled) is not bool:
-            raise ValueError('GPUの有効・無効を指定してください')
         with self.edit() as inv:
+            if template_revision is not None and (
+                    template_id not in inv['templates'] or
+                    template_fingerprint(inv['templates'][template_id]) != template_revision):
+                raise Conflict('テンプレートが変更または削除されました。作成内容を再確認してください')
             template = inv['templates'][template_id]
             self.iso(template['image_id'])
             ident = uuid.uuid4().hex[:12]
@@ -398,27 +407,21 @@ class VMManager:
                                          **self.attachment(inv, topology_id, segment))
             if internet_enabled:
                 vm['internet_enabled'] = True
-            if gpu_enabled:
-                vm['gpu_enabled'] = True
+            if username is not None:
+                vm['username'] = validate_username(username)
             self.save(inv)
             return dict(vm, status='stopped')
 
-    def set_vm_gpu(self, vm_id, enabled):
-        return self.set_gpu('vms', vm_id, enabled)
-
     def set_endpoint_gpu(self, endpoint_id, enabled):
-        return self.set_gpu('endpoints', endpoint_id, enabled)
-
-    def set_gpu(self, resource, ident, enabled):
         if type(enabled) is not bool:
             raise ValueError('GPUの有効・無効を指定してください')
         with self.edit() as inv:
-            item = inv[resource][ident]
-            if item.get('legacy_container') or item.get('kind', 'windows') not in ('windows', 'browser'):
-                raise ValueError('GPU設定は管理下で作成したWindows VMとChromeで変更できます')
+            item = inv['endpoints'][endpoint_id]
+            if item['kind'] != 'browser':
+                raise ValueError('GPU設定はChromeで変更できます')
             if item.get('deleting'):
                 raise Conflict('VMの削除が進行中です')
-            self.require_stopped(self.member_name(item), self.statuses())
+            self.require_stopped(self.endpoint_name(endpoint_id), self.statuses())
             item['gpu_enabled'] = enabled
             self.save(inv)
             return dict(item, status='stopped')
@@ -541,43 +544,56 @@ class VMManager:
         with self.edit() as inv:
             return endpoint_runtime.prepare_project(inv['endpoints'][endpoint_id], self.endpoint_dir(endpoint_id))
 
-    def apply_endpoint_project(self, endpoint_id):
-        directory = self.endpoint_dir(endpoint_id)
-        name = self.endpoint_name(endpoint_id)
+    def require_endpoint_stopped(self, name, statuses):
+        self.require_stopped(name, statuses)
+        if name + '-candidate' in statuses or name + '-previous' in statuses:
+            raise Conflict('前回のコンテナ更新が残っています。Dockerで候補コンテナを確認してください')
+
+    @contextmanager
+    def replace_endpoint(self, item, directory, statuses, spec, current=None):
+        name = spec['container_name']
         candidate = name + '-candidate'
         backup = name + '-previous'
+        # Compose identifies services by project even after a Docker rename.
+        project_id = f'wc-{self.scope}-{item["id"]}-{uuid.uuid4().hex[:8]}'
+        previous, promoted = False, False
+        try:
+            endpoint_runtime.create_container(self, item, directory, dict(spec, container_name=candidate),
+                                              project_id, current)
+            if name in statuses:
+                self.docker('container', 'rename', name, backup)
+                previous = True
+            self.docker('container', 'rename', candidate, name)
+            promoted = True
+            yield
+        except BaseException:
+            if promoted:
+                self.docker('container', 'rename', name, candidate)
+            if previous:
+                self.docker('container', 'rename', backup, name)
+            with suppress(RuntimeError, OSError, subprocess.TimeoutExpired):
+                # Creation can fail because an unrelated container owns this name.
+                if candidate in self.statuses():
+                    self.docker('container', 'rm', candidate)
+            raise
+        if previous:
+            self.docker('container', 'rm', backup)
+
+    def apply_endpoint_project(self, endpoint_id):
+        directory = self.endpoint_dir(endpoint_id)
         with self.edit() as inv:
             item = inv['endpoints'][endpoint_id]
             statuses = self.statuses()
-            self.require_stopped(name, statuses)
-            if candidate in statuses or backup in statuses:
-                raise Conflict('前回のCompose適用が残っています。Dockerで候補コンテナを確認してください')
+            self.require_endpoint_stopped(self.endpoint_name(endpoint_id), statuses)
             endpoint_runtime.prepare_project(item, directory)
             for part in ('home', 'socket'):
                 (directory / part).mkdir(mode=0o700, exist_ok=True)
             if item['kind'] != 'android':
                 (directory / 'resolv.conf').touch(exist_ok=True)
-            project_id = f'wc-{self.scope}-{endpoint_id}-{uuid.uuid4().hex[:8]}'
-            previous, promoted = False, False
-            try:
-                endpoint_runtime.compose_container(self, item, directory, candidate, project_id)
-                if name in statuses:
-                    self.docker('container', 'rename', name, backup)
-                    previous = True
-                self.docker('container', 'rename', candidate, name)
-                promoted = True
-                item['customized'] = True
+            item['customized'] = True
+            spec = endpoint_runtime.container_spec(self, item, directory)
+            with self.replace_endpoint(item, directory, statuses, spec):
                 self.save(inv)
-            except BaseException:
-                if promoted:
-                    self.docker('container', 'rename', name, candidate)
-                if previous:
-                    self.docker('container', 'rename', backup, name)
-                with suppress(RuntimeError, OSError, subprocess.TimeoutExpired):
-                    self.docker('container', 'rm', candidate)
-                raise
-            if previous:
-                self.docker('container', 'rm', backup)
             return dict(item, status='stopped')
 
     def start_endpoint(self, endpoint_id):
@@ -591,7 +607,7 @@ class VMManager:
             statuses = self.statuses()
             if statuses.get(name) == 'running':
                 return dict(item, status='running')
-            self.require_stopped(name, statuses)
+            self.require_endpoint_stopped(name, statuses)
             for part in ('home', 'socket'):
                 (directory / part).mkdir(mode=0o700, parents=True, exist_ok=True)
             topology = inv['topologies'].get(item['topology_id'])
@@ -608,30 +624,29 @@ class VMManager:
             for part in ('pulse.sock', 'camera.sock', 'camera-front.sock', 'camera-back.sock',
                          'speaker.sock', 'microphone.sock', endpoint_runtime.CHROME_GPU_READY):
                 (socket_path.parent / part).unlink(missing_ok=True)
-            if (name not in statuses or statuses[name] == 'dead'
-                    or endpoint_runtime.image_needs_upgrade(self, item, name)
-                    or endpoint_runtime.gpu_needs_update(self, item, name)
-                    or endpoint_runtime.android_dns_needs_update(self, item, name)
-                    or endpoint_runtime.camera_needs_update(self, item, name)):
+            spec = endpoint_runtime.container_spec(self, item, directory)
+            replacement = nullcontext()
+            if name not in statuses or statuses[name] == 'dead':
                 if name in statuses:
                     self.docker('container', 'rm', name)
-                if item.get('customized'):
-                    endpoint_runtime.compose_container(self, item, directory, name,
-                                                       f'wc-{self.scope}-{endpoint_id}')
-                else:
-                    endpoint_runtime.create_container(self, item, directory)
-            endpoint_runtime.configure_network(self, item)
-            self.docker('container', 'start', name)
-            try:
-                if topology:
-                    endpoint_runtime.attach(self, item, topology, router)
-                self.wait_container(name, lambda: endpoint_runtime.service_ready(
-                    socket_path, item['kind'], item.get('gpu_enabled', False)),
-                                    75 if item['kind'] == 'android' else 20)
-            except BaseException:
-                with suppress(RuntimeError, OSError, subprocess.TimeoutExpired):
-                    self.docker('container', 'stop', '--time', '2', name)
-                raise
+                endpoint_runtime.create_container(self, item, directory, spec, f'wc-{self.scope}-{endpoint_id}')
+            elif item['kind'] in ('android', 'browser'):
+                current, = json.loads(self.docker('container', 'inspect', name))
+                if endpoint_runtime.needs_update(self, item, spec, current):
+                    replacement = self.replace_endpoint(item, directory, statuses, spec, current)
+            with replacement:
+                endpoint_runtime.configure_network(self, item)
+                try:
+                    self.docker('container', 'start', name)
+                    if topology:
+                        endpoint_runtime.attach(self, item, topology, router)
+                    self.wait_container(name, lambda: endpoint_runtime.service_ready(
+                        socket_path, item['kind'], item.get('gpu_enabled', False)),
+                                        75 if item['kind'] == 'android' else 20)
+                except BaseException:
+                    with suppress(RuntimeError, OSError, subprocess.TimeoutExpired):
+                        self.docker('container', 'stop', '--time', '2', name)
+                    raise
             return dict(item, status='running')
 
     def stop_endpoint(self, endpoint_id):
@@ -892,11 +907,6 @@ class VMManager:
                 self.wait_container(name, qmp_ready, 20)
                 return dict(vm, status='running')
             self.require_stopped(name, statuses)
-            gpu = vm_gpu_args() if vm.get('gpu_enabled') else []
-            if gpu and any(peer.get('gpu_enabled') and
-                           statuses.get(self.vm_container(peer)) not in STOPPED
-                           for peer in inv['vms'].values() if peer['id'] != vm_id):
-                raise Conflict('別のVMが専用GPUを使用しています')
             if name in statuses:
                 self.docker('container', 'rm', name)
                 statuses.pop(name)
@@ -904,7 +914,7 @@ class VMManager:
                 raise ValueError('VMの状態ディレクトリのパスがUnixソケットには長すぎます')
             iso = self.iso(vm['image_id'])
             state.mkdir(mode=0o700, parents=True, exist_ok=True)
-            build_setup_iso(state)
+            build_setup_iso(state, username=vm.get('username'))
             install_relay(state)
             transfer_net, transfer_host = self.transfer_network(vm)
             nat = vm.get('internet_enabled', False) and not vm.get('topology_id')
@@ -928,7 +938,7 @@ class VMManager:
                 network = ['--network', 'container:' + router, '--device', '/dev/net/tun',
                            '-e', f'WINDOWS_TAP={tap}', '-e', f'WINDOWS_MAC={mac}']
 
-            self.docker('run', '-d', '--name', name, '--label', self.label, *network, *gpu,
+            self.docker('run', '-d', '--name', name, '--label', self.label, *network,
                         '--user', f'{os.getuid()}:{os.getgid()}',
                         '--group-add', str(Path('/dev/kvm').stat().st_gid),
                         '--device', '/dev/kvm', '--cap-drop', 'ALL',

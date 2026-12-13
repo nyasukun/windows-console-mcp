@@ -2,7 +2,7 @@
 import argparse
 import re
 from hmac import compare_digest
-from ipaddress import IPv4Address, IPv4Interface, IPv4Network
+from ipaddress import IPv4Address, IPv4Interface
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -17,7 +17,7 @@ from service import create_session, manager
 from endpoint_access import browser_debug_path, chrome_client
 from stream_utils import until_closed
 import endpoint_media as media
-from sse_connection import publish_sse_connection, sse_authority
+from sse_connection import SSE_NETWORKS, publish_sse_connection, sse_authority
 
 
 def application(address, port, token):
@@ -157,14 +157,13 @@ def main():
     parser.add_argument('--cert', required=True)
     parser.add_argument('--key', required=True)
     args = parser.parse_args()
-    private_ranges = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8')
-    if not any(args.bind.network.subnet_of(IPv4Network(block)) for block in private_ranges):
+    if not any(args.bind.network.subnet_of(block) for block in SSE_NETWORKS):
         parser.error('--bind must be inside a private IPv4 or loopback subnet')
     token = args.token_file.read_bytes().strip()
     if len(token) < 32 or not token.isascii() or any(byte <= 32 or byte >= 127 for byte in token):
         parser.error('Use a random ASCII bearer token of at least 32 characters')
     url = f'https://{args.bind.ip}:{args.port}/sse'
-    with publish_sse_connection(url, args.token_file, token):
+    with publish_sse_connection(url, args.token_file, token, cert_file=args.cert):
         uvicorn.run(application(args.bind, args.port, token), host=str(args.bind.ip), port=args.port,
                     ssl_certfile=args.cert, ssl_keyfile=args.key, proxy_headers=False,
                     access_log=False, lifespan='off', ws='websockets-sansio',

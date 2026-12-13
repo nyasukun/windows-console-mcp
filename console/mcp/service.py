@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import transfers
 from live import install as install_live_stream
 import hermes_bridge
+from hermes import training
 from control_config import CONTROL, LEGACY_CONTROL, KEYS, ROOT, SERVICE_STATE, STATE, configured_port, legacy_lock, store_port, validate_port
 from setup_media import build_setup_iso
 from vm_manager import VMManager
@@ -725,16 +726,15 @@ async def vm_template_delete(template_id: str) -> dict:
 
 @export_tool
 async def vm_create(name: str, template_id: str, topology_id: str | None = None,
-                    segment: str | None = None, internet_enabled: bool = False, gpu_enabled: bool = False) -> dict:
-    """Create a stopped VM from a template. An optional topology and its segment CIDR attach a NIC."""
+                    segment: str | None = None, internet_enabled: bool = False,
+                    username: str | None = None, template_revision: str | None = None) -> dict:
+    """Create a stopped VM. A topology and its segment CIDR attach a NIC.
+
+    Set username only when a passwordless local administrator is wanted during Windows setup.
+    Provide template_revision to reject changes to the reviewed template.
+    """
     return await asyncio.to_thread(manager.create_vm, name, template_id, topology_id, segment, internet_enabled,
-                                   gpu_enabled)
-
-
-@export_tool
-async def vm_set_gpu(vm_id: str, enabled: bool) -> dict:
-    """Enable or disable the host-configured dedicated PCI GPU for a stopped managed Windows VM."""
-    return await asyncio.to_thread(manager.set_vm_gpu, vm_id, enabled)
+                                   username=username, template_revision=template_revision)
 
 
 @export_tool
@@ -1079,9 +1079,48 @@ async def linux_tmux_send(endpoint_id: str, text: str = '', session: str = 'defa
 
 @export_tool
 async def hermes_run(prompt: str, vm_ids: list[str] | None = None,
-                     endpoint_ids: list[str] | None = None, timeout_seconds: int = 420) -> dict:
-    """Send a task to the isolated Hermes Agent. Explicitly select each managed VM or container it may access."""
-    return await hermes_bridge.run_task(manager, tools, prompt, vm_ids or [], endpoint_ids or [], timeout_seconds)
+                     endpoint_ids: list[str] | None = None, timeout_seconds: int = 420,
+                     agentmail_keys: bool = False) -> dict:
+    """Scope a Hermes task to selected devices. Set agentmail_keys to allow reading AgentMail key metadata."""
+    return await hermes_bridge.run_task(manager, tools, prompt, vm_ids or [], endpoint_ids or [], timeout_seconds,
+                                        agentmail_keys=agentmail_keys)
+
+
+@export_tool
+async def hermes_inspect() -> dict:
+    """Inspect Hermes voice skill text, revision, rollback availability, image and configured model IDs.
+    Use hermes_evaluate for a simulated trial, then hermes_train to apply reviewed guidance.
+    """
+    return await asyncio.to_thread(training.inspect_skill, hermes_bridge.STATE)
+
+
+@export_tool
+async def hermes_evaluate(prompt: str, expected_tool: str | None = None, guidance: str | None = None,
+                          expected_arguments: dict | None = None) -> dict:
+    """Test the current skill or preview additional guidance with the configured inference model.
+    Uses a synthetic inventory. Reports simulated actions without changing devices or saving guidance.
+    Set expected_tool and optionally expected_arguments to match a subset of the tool's input fields.
+    """
+    from hermes.evaluation import evaluate
+
+    skill = await asyncio.to_thread(training.preview, hermes_bridge.STATE, guidance)
+    catalog, _ = create_mcp()
+    return await evaluate(await catalog.list_tools(), prompt, skill, expected_tool,
+                          expected_arguments=expected_arguments)
+
+
+@export_tool
+async def hermes_train(guidance: str, expected_revision: str) -> dict:
+    """Append operator-approved instructions to the voice skill starting on the next turn.
+    Pass the revision from hermes_inspect. Use reviewed plain text and never include secrets.
+    """
+    return await asyncio.to_thread(training.update, hermes_bridge.STATE, expected_revision, guidance)
+
+
+@export_tool
+async def hermes_rollback(expected_revision: str) -> dict:
+    """Undo the last Hermes voice skill change. Supply the current revision from hermes_inspect."""
+    return await asyncio.to_thread(training.update, hermes_bridge.STATE, expected_revision, rollback=True)
 
 
 def stream_target(vm_id, endpoint_id=None, tab_id=None):
@@ -1092,11 +1131,15 @@ def stream_target(vm_id, endpoint_id=None, tab_id=None):
     return target_path(ident), manager.vm_dir(regular) if regular else None, False
 
 
-def create_session():
+def create_mcp():
     mcp = FastMCP('Windows VM Console')
     for tool in tools:
         mcp.add_tool(tool)
-    return install_live_stream(mcp, connection, stream_target)
+    return mcp, install_live_stream(mcp, connection, stream_target)
+
+
+def create_session():
+    return create_mcp()[1]
 
 
 if __name__ == '__main__':

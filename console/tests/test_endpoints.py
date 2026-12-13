@@ -1,4 +1,5 @@
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,8 @@ from vm_manager import Conflict, VMManager
 from endpoint_access import session_import_values
 from browser_extensions import unpack
 import android_access
+import endpoint_media
+import endpoint_runtime
 import server
 
 
@@ -63,6 +66,128 @@ class AndroidDisplay(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await ws.receive_bytes(timeout=3), b'frame')
 
 
+class AndroidRestart(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.manager = VMManager(state=root / 'state', media=root)
+        self.ident = self.manager.create_endpoint('Android', 'android')['id']
+        self.name = self.manager.endpoint_name(self.ident)
+        self.driver = '/opt/android-nvidia/libGLX_nvidia.so.0'
+        self.hardware = {
+            'devices': ['/dev/dri/renderD128:/dev/dri/renderD128', '/dev/dri/card1:/dev/dri/card1'],
+            'volumes': [{'type': 'bind', 'source': '/lib/driver.so.2', 'target': self.driver, 'read_only': True}],
+            'group_add': ['44', '990'], 'environment': {'ANDROID_NVIDIA_BUS_ID': 'PCI:101:0:0'},
+        }
+        self.container = {
+            'Config': {'Labels': {'windows-console.android-dns': '2'}, 'Env': ['ANDROID_NVIDIA_BUS_ID=PCI:101:0:0']},
+            'HostConfig': {'Devices': [{'PathOnHost': path, 'PathInContainer': path}
+                                       for path in ('/dev/kvm', '/dev/dri/card2', '/dev/dri/renderD129')],
+                           'GroupAdd': ['990', '44'], 'Dns': []},
+            'Mounts': [{'Source': '/lib/driver.so.2', 'Destination': self.driver, 'RW': False}],
+        }
+        self.created = []
+        self.containers = {self.name: 'original'}
+        self.enterContext(patch.object(self.manager, 'statuses', side_effect=lambda: {
+            name: 'exited' for name, owner in self.containers.items() if owner != 'unmanaged'}))
+        self.enterContext(patch.object(self.manager, 'docker', side_effect=self.docker))
+        self.wait = self.enterContext(patch.object(self.manager, 'wait_container'))
+        self.probe = self.enterContext(patch.object(endpoint_runtime, 'nvidia_hardware', return_value=self.hardware))
+
+    def docker(self, *args, **kwargs):
+        if args[:2] == ('container', 'inspect'):
+            if args[2] == '--format':
+                fmt = args[3]
+                if 'NetworkSettings.Networks' in fmt:
+                    return '{"none": {}}'
+                if 'android-dns' in fmt:
+                    return '2'
+            return json.dumps([self.container])
+        if args[0] == 'compose':
+            model = json.loads(Path(args[args.index('-f') + 1]).read_text())
+            name = model['services']['endpoint']['container_name']
+            if name in self.containers:
+                raise RuntimeError('name conflict')
+            self.created.append(model)
+            self.containers[name] = 'replacement'
+        elif args[:2] == ('container', 'rename'):
+            self.containers[args[3]] = self.containers.pop(args[2])
+        elif args[:2] == ('container', 'rm'):
+            self.containers.pop(args[2])
+        elif args[:2] not in (('container', 'start'), ('container', 'stop')):
+            self.fail(args)
+        return ''
+
+    def use_current_nodes(self):
+        self.container['HostConfig']['Devices'] = [{'PathOnHost': path, 'PathInContainer': path}
+            for path in ('/dev/dri/card1', '/dev/dri/renderD128', '/dev/kvm')]
+
+    def test_renumbered_drm_nodes_refresh_container_and_keep_android_volumes(self):
+        self.manager.start_endpoint(self.ident)
+        self.assertEqual(self.containers, {self.name: 'replacement'})
+        model, = self.created
+        self.assertCountEqual(model['services']['endpoint']['devices'], [
+            '/dev/kvm:/dev/kvm', '/dev/dri/card1:/dev/dri/card1', '/dev/dri/renderD128:/dev/dri/renderD128'])
+        self.assertEqual(model['volumes'], {
+            'android-data': {'name': self.name + '-android-data'},
+            'android-profile': {'name': self.name + '-android-profile'},
+        })
+
+    def test_driver_update_with_same_nodes_refreshes_library_mount(self):
+        self.use_current_nodes()
+        self.container['Mounts'][0]['Source'] = '/lib/driver.so.1'
+        self.manager.start_endpoint(self.ident)
+        self.assertEqual(self.containers, {self.name: 'replacement'})
+        self.assertIn(self.hardware['volumes'][0], self.created[0]['services']['endpoint']['volumes'])
+
+    def test_gpu_refresh_keeps_applied_custom_image_and_settings_without_building_drafts(self):
+        with self.manager.edit() as inventory:
+            inventory['endpoints'][self.ident]['customized'] = True
+            self.manager.save(inventory)
+        project = self.manager.prepare_endpoint_project(self.ident)
+        Path(project['compose']).write_text('unfinished: [')
+        self.container['Image'] = 'sha256:' + 'f' * 64
+        self.container['Config'].update(Cmd=['run', 'app'], Env=['MODE=applied', 'ANDROID_NVIDIA_BUS_ID=PCI:8:0:0'])
+        self.container['HostConfig'].update(Memory=1073741824, NanoCpus=1500000000)
+        self.manager.start_endpoint(self.ident)
+        spec = self.created[0]['services']['endpoint']
+        self.assertEqual(spec['image'], self.container['Image'])
+        self.assertEqual(spec['command'], ['run', 'app'])
+        self.assertEqual(spec['environment']['MODE'], 'applied')
+        self.assertEqual(spec['environment']['ANDROID_NVIDIA_BUS_ID'], 'PCI:101:0:0')
+        self.assertEqual((spec['mem_limit'], spec['cpus']), (1073741824, 1.5))
+
+    def test_unchanged_hardware_in_different_order_reuses_container(self):
+        self.use_current_nodes()
+        self.manager.start_endpoint(self.ident)
+        self.assertEqual(self.containers, {self.name: 'original'})
+        self.assertEqual(self.created, [])
+
+    def test_probe_failure_leaves_original_untouched(self):
+        self.probe.side_effect = RuntimeError('GPU unavailable')
+        with self.assertRaisesRegex(RuntimeError, 'GPU unavailable'):
+            self.manager.start_endpoint(self.ident)
+        self.assertEqual(self.containers, {self.name: 'original'})
+
+    def test_failed_replacement_restores_previous_container(self):
+        self.wait.side_effect = RuntimeError('startup failed')
+        with self.assertRaisesRegex(RuntimeError, 'startup failed'):
+            self.manager.start_endpoint(self.ident)
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(self.containers, {self.name: 'original'})
+
+    def test_unmanaged_name_conflict_does_not_remove_unrelated_container(self):
+        self.containers[self.name + '-candidate'] = 'unmanaged'
+        with self.assertRaisesRegex(RuntimeError, 'name conflict'):
+            self.manager.start_endpoint(self.ident)
+        self.assertEqual(self.containers, {self.name: 'original', self.name + '-candidate': 'unmanaged'})
+
+    def test_interrupted_swap_cannot_reuse_the_original_compose_project(self):
+        self.containers[self.name + '-previous'] = self.containers.pop(self.name)
+        with self.assertRaises(Conflict):
+            self.manager.start_endpoint(self.ident)
+        self.assertEqual(self.created, [])
+
+
 class ExtensionArchive(unittest.TestCase):
     def test_rejects_paths_outside_extension_before_extracting(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -94,6 +219,12 @@ class EndpointInventory(unittest.TestCase):
             self.manager.delete_topology(ident)
         moved = self.manager.set_endpoint_network(browser['id'], ident, '10.93.2.0/28')
         self.assertEqual(moved['address'], '10.93.2.14')
+
+    def test_running_chrome_missing_media_can_recommend_image_upgrade(self):
+        item = self.manager.create_endpoint('Chrome', 'browser')
+        self.docker.side_effect = ['1', '2', '3']
+        reason = endpoint_media.unavailable_reason(self.manager, item, 'speaker', running=True)
+        self.assertIn('音声対応版', reason)
 
     def test_dns_accepts_private_segment_addresses_and_protects_named_endpoints(self):
         ident = self.network['id']

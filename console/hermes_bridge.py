@@ -6,11 +6,9 @@ import os
 import re
 import shutil
 import socket
-import stat
 import tempfile
 import uuid
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
 
@@ -21,12 +19,10 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Mount, Route
 
-from control_config import ROOT, SERVICE_STATE, legacy_lock
+from control_config import ROOT, legacy_lock
+from hermes import agentmail
+from hermes.config import IMAGE, STATE, GPTLive, Provider
 
-IMAGE = ('nousresearch/hermes-agent:v0.23.6@'
-         'sha256:0baca7f8fc79c3cac0b06d3537e8d2e98b5ee1283f2d7d73a763d42cabfa579b')
-PROVIDERS = {'openai': 'https://api.openai.com/v1', 'openrouter': 'https://openrouter.ai/api/v1'}
-STATE = SERVICE_STATE / 'hermes'
 MODEL_ROUTES = {'chat/completions', 'responses'}
 NETWORK_SAFE_TOOLS = {
     'vm_status', 'vm_logs', 'container_logs', 'vm_start', 'vm_stop', 'container_start', 'container_stop',
@@ -42,32 +38,9 @@ DEVICE_TOOLS = NETWORK_SAFE_TOOLS | {
 MAX_MODEL_BODY = 32 * 1024 * 1024
 
 
-@dataclass(frozen=True)
-class Provider:
-    name: str
-    key: str = field(repr=False)
-    model: str
-
-    def __post_init__(self):
-        if (self.name not in PROVIDERS or not self.key or not self.key.isascii() or
-                not self.key.isprintable() or ' ' in self.key or
-                not re.fullmatch(r'[A-Za-z0-9_./:@-]{1,160}', self.model)):
-            raise ValueError('OpenAI または OpenRouter のモデルIDとAPIキーを確認してください')
-
-    @property
-    def origin(self):
-        return PROVIDERS[self.name]
-
-    @classmethod
-    def load(cls, path):
-        if path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-            raise ValueError('Hermes のプロバイダー設定は所有者だけが読めるようにしてください')
-        return cls(**json.loads(path.read_text()))
-
-
 def scoped_mcp(manager, tools, vm_ids, endpoint_ids):
     groups = {'vm_id': frozenset(vm_ids), 'endpoint_id': frozenset(endpoint_ids)}
-    getters = {'vm_id': manager.vm, 'endpoint_id': manager.endpoint}
+    getters = {'vm_id': 'vm', 'endpoint_id': 'endpoint'}
     mcp = FastMCP('Windows Console selected devices', stateless_http=True, json_response=True,
                   streamable_http_path='/')
 
@@ -78,7 +51,7 @@ def scoped_mcp(manager, tools, vm_ids, endpoint_ids):
             ident = values.get(key)
             if ident not in groups[key]:
                 raise ValueError('Select an explicit device in the task scope')
-            item = await asyncio.to_thread(getters[key], ident)
+            item = await asyncio.to_thread(getattr(manager, getters[key]), ident)
             if item.get('legacy_container'):
                 raise ValueError('Legacy VM access is outside the managed-device scope')
             if tool.__name__ not in NETWORK_SAFE_TOOLS and (item.get('internet_enabled') or item.get('topology_id')):
@@ -151,8 +124,12 @@ def provider_routes(provider, client):
 @asynccontextmanager
 async def private_bridge(directory, provider, mcp):
     async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10), trust_env=False) as client:
-        app = Starlette(routes=[Mount('/mcp', mcp.streamable_http_app()), *provider_routes(provider, client)],
-                        lifespan=lambda _: mcp.session_manager.run())
+        routes = provider_routes(provider, client)
+        if mcp is None:
+            app = Starlette(routes=routes)
+        else:
+            routes.append(Mount('/mcp', mcp.streamable_http_app()))
+            app = Starlette(routes=routes, lifespan=lambda _: mcp.session_manager.run())
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             address = directory / 'bridge.sock'
             listener.bind(str(address))
@@ -176,40 +153,66 @@ async def private_bridge(directory, provider, mcp):
 
 def container_command(name, workspace, directory):
     uid, gid = os.getuid(), os.getgid()
+    mounts = [] if workspace is None else [
+        '--mount', f'source={workspace},target=/workspace,type=bind']
     return ['docker', 'run', '--rm', '-i', '--pull=never', '--name', name, '--network', 'none',
             '--user', f'{uid}:{gid}', '--init', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
             '--read-only', '--pids-limit', '128', '--memory', '2g',
             '--tmpfs', '/tmp:size=512m,mode=1777', '--tmpfs', f'/opt/data:size=256m,mode=700,uid={uid},gid={gid}',
-            '--mount', f'source={workspace},target=/workspace,type=bind',
+            *mounts,
             '--mount', f'source={directory},target=/run/windows-console,type=bind,readonly',
-            '--workdir', '/workspace', '-e', 'HOME=/opt/data', '-e', 'UV_CACHE_DIR=/tmp/uv-cache',
+            '--workdir', '/opt/data' if workspace is None else '/workspace', '-e', 'HOME=/opt/data', '-e', 'UV_CACHE_DIR=/tmp/uv-cache',
             '--entrypoint', '/opt/hermes/.venv/bin/python', IMAGE,
             '/run/windows-console/sandbox.py']
 
 
-async def run_task(manager, tools, prompt, vm_ids, endpoint_ids, timeout_seconds):
+def inference_provider():
+    try:
+        return Provider.load(STATE / 'provider.json')
+    except FileNotFoundError:
+        raise ValueError('ホストで console/hermes/setup.sh を実行してください') from None
+
+
+async def run_voice(provider, prompt, mcp, *, skill=None):
+    """Run one voice turn with the call's MCP and a private skill snapshot."""
+    return await _run(provider, prompt, 180, mcp=mcp, skill=skill)
+
+
+async def run_task(manager, tools, prompt, vm_ids, endpoint_ids, timeout_seconds, *, agentmail_keys=False):
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode('utf-8')) > 32000:
         raise ValueError('Hermes の指示を UTF-8 で32,000バイトまで指定してください')
     if type(timeout_seconds) is not int or not 10 <= timeout_seconds <= 900:
         raise ValueError('Hermes の実行時間は10〜900秒で指定してください')
-    for ids, getter in ((vm_ids, manager.vm), (endpoint_ids, manager.endpoint)):
+    for ids, getter in ((vm_ids, 'vm'), (endpoint_ids, 'endpoint')):
         if len(ids) > 16 or any(not re.fullmatch('[0-9a-f]{12}', ident) for ident in ids):
             raise ValueError('管理対象のIDを各16件まで指定してください')
         for ident in set(ids):
-            await asyncio.to_thread(getter, ident)
-    try:
-        provider = Provider.load(STATE / 'provider.json')
-    except FileNotFoundError:
-        raise ValueError('ホストで console/hermes/setup.sh を実行してください') from None
+            await asyncio.to_thread(getattr(manager, getter), ident)
+    provider = inference_provider()
     workspace = STATE.absolute() / 'workspace'
     if not workspace.is_dir() or workspace.is_symlink():
         raise ValueError('Hermes の作業ディレクトリをセットアップしてください')
-    request = json.dumps({'model': provider.model, 'prompt': prompt}, ensure_ascii=False).encode()
     mcp = scoped_mcp(manager, tools, vm_ids, endpoint_ids)
+    if agentmail_keys:
+        agentmail.register(mcp, STATE)
+    response = await _run(provider, prompt, timeout_seconds, workspace=workspace, mcp=mcp)
+    return {'response': response}
+
+
+async def _run(provider, prompt, timeout_seconds, *, workspace=None, mcp=None, skill=None):
+    request = json.dumps({'model': provider.model, 'prompt': prompt, 'voice': workspace is None},
+                         ensure_ascii=False).encode()
     name = 'windows-console-hermes-' + uuid.uuid4().hex
-    with legacy_lock(STATE), tempfile.TemporaryDirectory(prefix='wc-hermes-', dir='/tmp') as path:
+    voice_lock = 'evaluation.lock' if skill is not None else 'voice.lock'
+    lock = legacy_lock(STATE, filename=voice_lock) if workspace is None else legacy_lock(STATE)
+    with lock, tempfile.TemporaryDirectory(prefix='wc-hermes-', dir='/tmp') as path:
         directory = Path(path)
         shutil.copyfile(ROOT / 'hermes/sandbox.py', directory / 'sandbox.py')
+        if workspace is None:
+            if skill is None:
+                from hermes.training import active_skill
+                skill = active_skill(STATE)
+            (directory / 'SKILL.md').write_text(skill, encoding='utf-8')
         async with private_bridge(directory, provider, mcp):
             process = await asyncio.create_subprocess_exec(*container_command(name, workspace, directory),
                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -230,4 +233,4 @@ async def run_task(manager, tools, prompt, vm_ids, endpoint_ids, timeout_seconds
         if b'No such image' in stderr or b'Unable to find image' in stderr:
             raise RuntimeError('Hermes イメージがありません。ホストで console/hermes/setup.sh を実行してください')
         raise RuntimeError(f'Hermes の実行に失敗しました · 終了コード {process.returncode}')
-    return {'response': stdout.decode(errors='replace')[-65536:].strip()}
+    return stdout.decode(errors='replace')[-65536:].strip()

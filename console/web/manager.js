@@ -43,7 +43,7 @@ async function api(path, method = 'GET', data = {}) {
   return result;
 }
 
-async function refresh({paint = true} = {}) {
+export async function refresh({paint = true} = {}) {
   const request = ++latestRefresh;
   try {
     const result = await api('management');
@@ -129,7 +129,7 @@ function empty(text) {
   return element('p', text, 'empty');
 }
 
-function config(vm) {
+export function config(vm) {
   return `${vm.vcpus} vCPU · ${vm.ram_mib.toLocaleString()} MiB · ${vm.disk_gib} GiB`;
 }
 
@@ -175,7 +175,7 @@ function renderVMs(topologies) {
     makeDeviceDraggable(row, vm, canMove);
     const identity = row.insertCell();
     identity.append(element('strong', vm.name), element('div', config(vm), 'meta'));
-    if (vm.gpu_enabled) identity.append(element('div', '専用GPUを割り当て', 'meta'));
+    if (vm.username) identity.append(element('div', 'ローカルユーザー ' + vm.username, 'meta'));
     if (vm.legacy_container) identity.append(element('div', vm.image_id, 'meta'));
     const topology = topologies.get(vm.topology_id);
     const network = row.insertCell();
@@ -212,7 +212,7 @@ function renderVMs(topologies) {
       actions.append(action('起動', () => startDevice(vm, false)),
         action('起動して開く', () => startDevice(vm, true)));
       if (!vm.legacy_container) {
-        actions.append(action('接続先を変更', () => openNetwork(vm)), action('GPU設定', () => openGPU(vm)));
+        actions.append(action('接続先を変更', () => openNetwork(vm)));
         if (!vm.topology_id) actions.append(action('インターネット設定', () => openInternet(vm)));
       }
     }
@@ -599,13 +599,12 @@ function openVM() {
     const templates = inventory.templates.map(item => [item.id, `${item.name}（${config(item)}）`]);
     const template = select('テンプレート', templates[0][0], templates);
     const network = networkFields(undefined, true);
-    const gpu = gpuField(false, false);
     const guide = action('AIエージェントで操作', () => openAgentGuide({
       name: name.value, templateId: template.value, network: network()
     }));
     guide.classList.add('agent-guide-entry');
     fields.append(guide);
-    return () => ({name: name.value, template_id: template.value, gpu_enabled: gpu.checked, ...network()});
+    return () => ({name: name.value, template_id: template.value, ...network()});
   }, 'vms', 'POST');
 }
 
@@ -614,7 +613,7 @@ function openEndpoint() {
     const name = input('コンテナ名', '', {maxLength: 80});
     const kind = select('種類', 'browser', [['browser', 'Chrome'], ['android', 'Android'], ['linux', 'Linux']]);
     const network = networkFields(undefined, true);
-    const gpu = gpuField(true, false);
+    const gpu = gpuField(false);
     const updateGPU = () => { gpu.closest('.field').hidden = kind.value !== 'browser'; };
     kind.addEventListener('change', updateGPU);
     updateGPU();
@@ -644,17 +643,14 @@ function openInternet(vm) {
   }, resourcePath(vm) + '/internet', 'PUT');
 }
 
-function gpuField(browser, enabled) {
-  return field(browser ? 'NVIDIA GPUを使用する' : 'ホストの専用GPUを割り当てる',
-    Object.assign(element('input'), {type: 'checkbox', checked: enabled}));
+function gpuField(enabled) {
+  return field('NVIDIA GPUを使用する', Object.assign(element('input'), {type: 'checkbox', checked: enabled}));
 }
 
 function openGPU(item) {
   dialog(`${item.name} のGPU設定`, '保存', () => {
-    const browser = item.kind === 'browser';
-    const gpu = gpuField(browser, !!item.gpu_enabled);
-    fields.append(element('p', browser ? '次の起動からホスト側で設定した NVIDIA GPU を使います。' :
-      'ホスト管理者が VFIO に割り当てた専用GPUを次の起動から使います。Windows には対応するGPUドライバーが必要です。', 'meta'));
+    const gpu = gpuField(!!item.gpu_enabled);
+    fields.append(element('p', '次の起動からホスト側で設定した NVIDIA GPU を使います。', 'meta'));
     return () => ({enabled: gpu.checked});
   }, resourcePath(item) + '/gpu', 'PUT');
 }

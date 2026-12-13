@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 
+from hermes_http import install as install_hermes
 from live_screen import frames, jpeg
 from endpoint_http import ENDPOINT_ADMIN, install as install_endpoints
 from management_http import install as install_management
@@ -498,6 +499,7 @@ def create_app(manager=None):
                           ('display-frames', display_frames), ('walkthrough', managed_walkthrough)):
         app.router.add_get(prefix + path, for_vm(handler))
     install_management(app, manager)
+    install_hermes(app)
     app.router.add_static('/ui/', ROOT / 'web')
     app.router.add_static('/spice/', SPICE_JS)
     return app

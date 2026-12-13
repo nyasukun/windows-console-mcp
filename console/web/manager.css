@@ -50,7 +50,7 @@ td:nth-child(3) { min-width: 154px }
 .state { font-size: .85rem; white-space: nowrap; color: var(--muted) }
 .state::before { content: ''; display: inline-block; width: .48rem; height: .48rem; margin-right: .45rem; background: currentColor; border-radius: 50%; vertical-align: .07em }
 .state.running { color: #81e5b7 }
-#message, #form-error { color: #ffd0d0; white-space: pre-wrap; overflow-wrap: anywhere }
+#message, #form-error, #hermes-vm-error { color: #ffd0d0; white-space: pre-wrap; overflow-wrap: anywhere }
 #message { margin-bottom: 16px; padding: 10px 14px; border: 1px solid #73454f; border-radius: 8px; background: #332331 }
 dialog { width: min(460px, 100% - 36px); border-radius: 12px; border: 1px solid #485670; background: var(--panel); color: inherit; padding: 22px }
 dialog::backdrop { background: #060911a8 }
@@ -62,6 +62,16 @@ input:not([type=checkbox]), select, textarea { padding: .45rem .55rem; width: 10
 textarea { resize: vertical }
 footer { display: flex; justify-content: end; gap: .6rem; margin-top: 18px }
 #form-error { margin-top: .7rem }
+#hermes-call-status { margin-top: .65rem; color: var(--muted) }
+#hermes-conversation { display: grid; gap: .6rem; max-height: min(45vh, 24rem); overflow: auto }
+#hermes-conversation:not(:empty) { margin-top: .85rem }
+#hermes-conversation p { padding: .55rem .7rem; border-radius: 7px; background: #242e40; white-space: pre-wrap; overflow-wrap: anywhere }
+#hermes-dialog:has(#hermes-vm-draft:not([hidden])) #hermes-conversation { max-height: min(18vh, 9rem) }
+#hermes-vm-draft { margin-top: 1rem; padding: .9rem 0; border-block: 1px solid var(--border) }
+#hermes-vm-draft fieldset { display: grid; gap: .65rem; margin: 0; padding: 0; border: 0; min-inline-size: 0 }
+#hermes-vm-draft legend { padding: 0; margin-bottom: .5rem; font-weight: 650 }
+#hermes-vm-draft .field { min-width: 0 }
+#hermes-vm-draft .actions button { font-size: 1rem }
 @media (max-width: 510px) {
   main { width: calc(100% - 24px); margin-top: 24px }
   .heading { align-items: flex-start; flex-direction: column }

@@ -77,7 +77,6 @@ def install(app, manager):
         ('POST', '/api/vms'): manager.create_vm,
         ('PUT', '/api/vms/{vm_id}/network'): manager.set_vm_network,
         ('PUT', '/api/vms/{vm_id}/internet'): manager.set_internet,
-        ('PUT', '/api/vms/{vm_id}/gpu'): manager.set_vm_gpu,
         ('POST', '/api/vms/{vm_id}/start'): manager.start_vm,
         ('POST', '/api/vms/{vm_id}/stop'): manager.stop_vm,
         ('DELETE', '/api/vms/{vm_id}'): manager.delete_vm,

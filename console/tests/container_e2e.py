@@ -1279,7 +1279,7 @@ services:
         await expect(page.get_by_role('tab', name='Windows HTTP fixture ' + linux['address'])).to_be_visible()
 
     @staticmethod
-    def windows_fixture_iso(state):
+    def windows_fixture_iso(state, username=None):
         directory = state / 'setup'
         directory.mkdir(parents=True, exist_ok=True)
         reply = directory / 'Autounattend.xml'

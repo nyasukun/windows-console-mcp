@@ -87,6 +87,8 @@ stdio と LAN の SSE の両方で使えます。既にインストール済み�
 
 ### LAN から SSE で接続する
 
+VM 管理画面からの [Hermes 通話](../docs/hermes.md#vm-管理画面から通話する)も、この認証済み SSE サーバーに接続します。外部クライアントは `hermes_inspect`、`hermes_evaluate`、`hermes_train`、`hermes_rollback` で[通話用スキルの確認・評価・更新・復元](../docs/hermes.md#公開-mcp-から-hermes-のスキルを改善する)を行えます。
+
 VM 管理の「AIエージェントで操作」→「SSE 接続」に、稼働中のサーバーの URL が表示されます。「トークンを表示」からトークンを個別にコピーできます。SSE 対応の OpenCode 向け設定もコピーでき、トークンはクライアントの `WINDOWS_CONSOLE_MCP_TOKEN` 環境変数で渡します。
 
 MCP クライアントでトランスポートに **SSE**、URL に `https://<ホストのLAN IP>:6084/sse` を指定します。SSE 接続とメッセージ送信の両方に `Authorization: Bearer <トークン>` ヘッダーを付け、ホストのサーバー証明書をクライアントで信頼します。

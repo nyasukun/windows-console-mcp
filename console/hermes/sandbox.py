@@ -4,6 +4,7 @@ from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 
 BRIDGE = '/run/windows-console/bridge.sock'
@@ -43,15 +44,31 @@ async def run(request):
         config = {
             'model': {'provider': 'custom', 'default': request['model'], 'base_url': base + '/provider/v1',
                       'api_key': 'windows-console-local', 'api_mode': 'chat_completions'},
-            'terminal': {'backend': 'local', 'cwd': '/workspace'},
             'tools': {'tool_search': {'enabled': 'off'}},
-            'mcp_servers': {'windows_console': {'url': base + '/mcp/', 'transport': 'streamable-http'}},
         }
+        config['mcp_servers'] = {'windows_console': {'url': base + '/mcp/', 'transport': 'streamable-http'}}
+        if request['voice']:
+            config['skills'] = {'inline_shell': False}
+            config['platform_toolsets'] = {'cli': ['windows_console']}
+            config['mcp_servers']['windows_console']['tools'] = {
+                'prompts': False,
+            }
+            toolsets = ['--toolsets', 'windows_console']
+        else:
+            config['terminal'] = {'backend': 'local', 'cwd': '/workspace'}
+            toolsets = ['--toolsets', 'terminal,file,windows_console']
+        skills = []
+        if request['voice']:
+            # Hermes loads launch skills from the profile before starting inference.
+            skill = HERMES_HOME / 'skills' / 'windows-console'
+            skill.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path(__file__).with_name('SKILL.md'), skill / 'SKILL.md')
+            skills = ['--skills', skill.name]
         (HERMES_HOME / 'config.yaml').write_text(json.dumps(config), encoding='utf-8')
         env = dict(os.environ, OPENAI_BASE_URL=base + '/provider/v1', OPENAI_API_KEY='windows-console-local',
                    HERMES_WRITE_SAFE_ROOT='/opt/data:/workspace')
         agent = await asyncio.create_subprocess_exec('/opt/hermes/bin/hermes', 'chat', '--format', 'stream-json',
-            '--toolsets', 'terminal,file,windows_console', '--query-file', '-', env=env,
+            *toolsets, *skills, '--query-file', '-', env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=1024 * 1024)
         try:
             agent.stdin.write(request['prompt'].encode('utf-8'))

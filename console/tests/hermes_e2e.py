@@ -10,15 +10,79 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from mcp.shared.memory import create_connected_server_and_client_session
 
 CONSOLE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(CONSOLE), str(CONSOLE / 'mcp')]
 import hermes_bridge
 import service
+from hermes.voice import object_result
 from vm_manager import VMManager
 
 
 class HermesE2E(unittest.IsolatedAsyncioTestCase):
+    async def test_external_coaching_workflow(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='hermes-coaching-')))
+        provider = hermes_bridge.Provider('openai', 'mock-coaching-key', 'gpt-4.1-mini')
+        credentials = state / 'provider.json'
+        credentials.write_text(json.dumps(asdict(provider)))
+        credentials.chmod(0o600)
+        guidance = 'For the coaching fixture, identify the Linux machine as Cedar.'
+        expected_reply = 'Cedar action simulated'
+        lessons = []
+        results = []
+
+        def upstream(request):
+            self.assertEqual(str(request.url), provider.origin + '/chat/completions')
+            self.assertEqual(request.headers['authorization'], 'Bearer ' + provider.key)
+            payload = json.loads(request.content)
+            names = [tool.get('function', {}).get('name', '') for tool in payload.get('tools', [])]
+            start = next((name for name in names if name.endswith('__container_start')), None)
+            messages = payload.get('messages', [])
+            results.extend(str(m.get('content', '')) for m in messages if m.get('role') == 'tool')
+            if not start or lessons:
+                return model_reply(payload, {'content': expected_reply})
+            lessons.append(guidance in json.dumps(messages))
+            return model_reply(payload, {'tool_calls': [{
+                'index': 0, 'id': 'fixture_start', 'type': 'function',
+                'function': {'name': start, 'arguments': json.dumps({'endpoint_id': '300000000002'})},
+            }]})
+
+        real_client = httpx.AsyncClient
+        transport = httpx.MockTransport(upstream)
+        self.enterContext(patch.object(hermes_bridge, 'STATE', state))
+        self.enterContext(patch.object(hermes_bridge.httpx, 'AsyncClient',
+                                       side_effect=lambda **kwargs: real_client(transport=transport, **kwargs)))
+        controller = self.enterContext(patch.object(service, 'manager', spec_set=VMManager))
+        async with create_connected_server_and_client_session(service.create_mcp()[0]) as client:
+            async def call(tool, **kwargs):
+                reply = await client.call_tool(tool, kwargs)
+                self.assertFalse(reply.isError, reply.content)
+                return object_result(reply)
+
+            before = await call('hermes_inspect')
+            self.assertEqual(before['guidance'], '')
+            self.assertNotIn(provider.key, str(before))
+            trial = await call('hermes_evaluate', prompt='Start the Linux container.',
+                               expected_tool='container_start', guidance=guidance,
+                               expected_arguments={'endpoint_id': '300000000002'})
+            self.assertEqual(lessons, [True])
+            self.assertTrue(any('simulated' in result for result in results), results)
+            self.assertEqual(trial['answer'], expected_reply)
+            self.assertTrue(trial['passed'])
+            self.assertEqual(trial['actions'], [{'tool': 'container_start', 'fields': ['endpoint_id'], 'valid': True}])
+            self.assertEqual(await call('hermes_inspect'), before)
+            saved = await call('hermes_train', guidance=guidance, expected_revision=before['revision'])
+            after = await call('hermes_inspect')
+            self.assertEqual(after['revision'], saved['revision'])
+            self.assertNotEqual(after['revision'], before['revision'])
+            self.assertTrue(after['rollback_available'])
+            self.assertEqual(after['guidance'], guidance)
+            self.assertIn(guidance, after['skill'])
+            await call('hermes_rollback', expected_revision=after['revision'])
+            self.assertEqual(await call('hermes_inspect'), before)
+        self.assertEqual(controller.mock_calls, [])
+
     async def test_agent_uses_mcp_and_edits_project_workspace(self):
         provider_name = os.getenv('WINDOWS_HERMES_E2E_PROVIDER', 'openai')
         model = 'gpt-4.1-mini' if provider_name == 'openai' else 'openai/gpt-4.1-mini'
