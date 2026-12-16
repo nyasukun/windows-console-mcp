@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 
 from hermes_http import install as install_hermes
+from hermes.webapp import start_resident
+from hermes.webapp_proxy import proxy as webapp_proxy
 from live_screen import frames, jpeg
 from endpoint_http import ENDPOINT_ADMIN, install as install_endpoints
 from management_http import install as install_management
@@ -20,6 +22,7 @@ from qmp import Monitor, SocketReplaced, socket_identity
 from stream_input import CONSOLE_SESSION, batch_input
 from walkthrough import Walkthrough
 from transfer_http import GuestServer
+import windows_upload
 from control_config import CONTROL, LEGACY_CONTROL, KEYS, ROOT, SERVICE_STATE, STATE, configured_port
 SPICE_JS = Path(os.environ.get('CONSOLE_SPICE_SRC', Path.home() / '.local/share/windows-console/spice-src'))
 BUTTONS = ('left', 'middle', 'right', 'side', 'extra')
@@ -50,10 +53,15 @@ async def text_bridge(op, text='', state=None, check_socket=None):
         request_id = uuid.uuid4().hex
         writer.write(json.dumps(dict(id=request_id, op=op, data=base64.b64encode(data).decode())).encode()+b'\n')
         await writer.drain()
-        async with asyncio.timeout(20):
+        pending = False
+        async with asyncio.timeout(20) as deadline:
             while line := await reader.readline():
                 answer = json.loads(line)
                 if answer.get('id') == request_id:
+                    if op == 'download' and not pending and answer.get('pending') is True:
+                        pending = True
+                        deadline.reschedule(asyncio.get_running_loop().time() + 1800)
+                        continue
                     if not answer.get('ok'):
                         raise ValueError(answer.get('error', 'Windows clipboard error'))
                     return base64.b64decode(answer.get('data', '')).decode()
@@ -147,6 +155,8 @@ async def input_session(request):
                             keys.clear()
                             buttons.clear()
                         elif op in ('paste','type','copy','ping'):
+                            if shared.get('downloading'):
+                                raise ValueError('ファイル転送中はテキスト操作を使用できません。')
                             result = await text_bridge(op, msg.get('text',''), shared.get('state'), check_socket)
                             await ws.send_json({'id':msg.get('id'), 'result':result})
                         elif op != 'move':
@@ -266,11 +276,17 @@ async def administrative(request):
             if '\x00' in value:
                 raise web.HTTPBadRequest(text='Clipboard text must not contain NUL')
             async with shared['input_lock']:
+                if shared.get('downloading'):
+                    raise ValueError('ファイル転送中はクリップボードを使用できません。')
                 if request.get(CONSOLE_SESSION) is None:
                     answer = await text_bridge(op, value)
                 else:
                     answer = await text_bridge(op, value, state, monitor.check_socket)
             result = {'text': answer} if op == 'clipboard-read' else {'written': True}
+        elif op == 'transfer-deliver':
+            body = await request.json()
+            token = body.get('transfer_id') if isinstance(body, dict) else None
+            return await windows_upload.deliver(request, shared, token, text_bridge)
         elif op == 'transfer-server':
             attach = (await request.json()).get('attach', True)
             result = await request.app['guest_server'](request, state, monitor if attach else None)
@@ -302,7 +318,7 @@ async def administrative(request):
         else:
             raise web.HTTPNotFound()
         return web.json_response(result)
-    except (KeyError, ValueError, OSError, TimeoutError) as exc:
+    except (KeyError, ValueError, RuntimeError, OSError, TimeoutError) as exc:
         raise web.HTTPServiceUnavailable(text=str(exc) or 'QEMU timed out') from exc
 
 
@@ -317,8 +333,7 @@ def allowed_media_paths(state=STATE):
 def private_app(app):
     sessions = app['console_sessions']
     manager = sessions.manager
-    guests = {}
-    guest_lock = asyncio.Lock()
+    guests = sessions.guests
 
     @web.middleware
     async def choose_session(request, handler):
@@ -327,20 +342,6 @@ def private_app(app):
         vm_id = request.match_info.get('vm_id')
         request[CONSOLE_SESSION] = sessions.get(vm_id) if vm_id else sessions.legacy()
         return await handler(request)
-
-    async def guest_server(request, state, monitor):
-        vm_id = request.match_info.get('vm_id')
-        host = manager.transfer_network(manager.vm(vm_id))[1] if vm_id and state != manager.legacy_state else None
-        async with guest_lock:
-            entry = guests.get(state)
-            if entry is None or entry[0] != host:
-                if entry is not None:
-                    await entry[1].close()
-                guest = GuestServer(state, host) if host else GuestServer(state)
-                guests[state] = (host, guest)
-            else:
-                guest = entry[1]
-            return await guest.ensure(monitor)
 
     async def restore_guests(app):
         for vm in manager.read()['vms'].values():
@@ -359,8 +360,7 @@ def private_app(app):
         try:
             yield
         finally:
-            for _, guest in guests.values():
-                await guest.close()
+            await sessions.close_guests()
 
     async def walkthrough(request):
         return await request[CONSOLE_SESSION]['demo'].events(request)
@@ -368,7 +368,8 @@ def private_app(app):
     private = web.Application(middlewares=[choose_session])
     private['admin'] = True
     private['port'] = app['port']
-    private['guest_server'] = guest_server
+    private['console_sessions'] = sessions
+    private['guest_server'] = sessions.guest_server
     private.cleanup_ctx.append(restore_guests)
     prefix = r'/vms/{vm_id:[0-9a-f]{12}}'
     for scope in ('', prefix):
@@ -408,6 +409,28 @@ class ManagedConsoleSessions:
         self.sessions = {}
         self.legacy_demo = Walkthrough()
         self.legacy_shared = None
+        self.guests = {}
+        self.guest_lock = asyncio.Lock()
+
+    async def guest_server(self, request, state, monitor):
+        manager, guests = self.manager, self.guests
+        vm_id = request.match_info.get('vm_id')
+        host = manager.transfer_network(manager.vm(vm_id))[1] if vm_id and state != manager.legacy_state else None
+        async with self.guest_lock:
+            entry = guests.get(state)
+            if entry is None or entry[0] != host:
+                if entry is not None:
+                    await entry[1].close()
+                guest = GuestServer(state, host) if host else GuestServer(state)
+                guests[state] = (host, guest)
+            else:
+                guest = entry[1]
+            return await guest.ensure(monitor)
+
+    async def close_guests(self):
+        for _, guest in self.guests.values():
+            await guest.close()
+        self.guests.clear()
 
     def legacy(self):
         state = self.manager.legacy_state
@@ -449,7 +472,7 @@ class ManagedConsoleSessions:
 
 def create_app(manager=None):
     manager = manager or VMManager()
-    app = web.Application(middlewares=[local_only])
+    app = web.Application(middlewares=[webapp_proxy, local_only])
     install_endpoints(app, manager)
     app['port'] = configured_port()
     sessions = ManagedConsoleSessions(manager)
@@ -473,6 +496,9 @@ def create_app(manager=None):
     async def manager_index(request):
         return web.FileResponse(ROOT / 'web/manager.html')
 
+    async def hermes_index(request):
+        return web.FileResponse(ROOT / 'web/hermes.html')
+
     async def home(request):
         raise web.HTTPFound('/vms/')
 
@@ -490,16 +516,22 @@ def create_app(manager=None):
 
     async def close_sessions(app):
         sessions.close()
+        await sessions.close_guests()
 
+    async def upload(request):
+        return await windows_upload.upload(request, text_bridge)
+
+    app.router.add_post(r'/api/vms/{vm_id:[0-9a-f]{12}}/files', upload)
     app.on_cleanup.append(close_sessions)
     app.router.add_get('/', home)
     app.router.add_get('/vms/', manager_index)
+    app.router.add_get('/hermes/', hermes_index)
     prefix = r'/vms/{vm_id:[0-9a-f]{12}}/console/'
     for path, handler in (('', index), ('input', input_session), ('display', display),
                           ('display-frames', display_frames), ('walkthrough', managed_walkthrough)):
         app.router.add_get(prefix + path, for_vm(handler))
     install_management(app, manager)
-    install_hermes(app)
+    install_hermes(app, manager)
     app.router.add_static('/ui/', ROOT / 'web')
     app.router.add_static('/spice/', SPICE_JS)
     return app
@@ -507,6 +539,7 @@ def create_app(manager=None):
 
 def main():
     app = create_app()
+    app.on_startup.append(start_resident)
     # asyncio removes an existing Unix socket on bind. Protect the running
     # service when someone also launches the console manually.
     SERVICE_STATE.mkdir(mode=0o700, parents=True, exist_ok=True)

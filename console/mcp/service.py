@@ -17,9 +17,9 @@ from pydantic import Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import transfers
-from live import install as install_live_stream
+from live import StreamTarget, install as install_live_stream
 import hermes_bridge
-from hermes import training
+from hermes import mailbox, training
 from control_config import CONTROL, LEGACY_CONTROL, KEYS, ROOT, SERVICE_STATE, STATE, configured_port, legacy_lock, store_port, validate_port
 from setup_media import build_setup_iso
 from vm_manager import VMManager
@@ -100,8 +100,10 @@ def managed_target(vm_id=None):
 
 async def control(op, *, vm_id=None, **body):
     path = '' if op == 'health' else target_path(target_id(vm_id))
+    # The Windows helper acknowledges receipt first, then streams the staged file.
+    options = {'timeout': aiohttp.ClientTimeout(total=1850)} if op == 'transfer-deliver' else {}
     async with connection() as session:
-        async with session.post('http://localhost' + path + '/control/' + op, json=body) as response:
+        async with session.post('http://localhost' + path + '/control/' + op, json=body, **options) as response:
             if not response.ok:
                 raise RuntimeError(await response.text())
             if op == 'screen':
@@ -636,7 +638,7 @@ async def file_write_chunk(transfer_id: str, offset: Annotated[int, Field(ge=0)]
 
 @export_tool
 async def file_publish(transfer_id: str, vm_id: str | None = None) -> dict:
-    """Finish the file and return the selected VM's guest-only download URL."""
+    """Finish staging and return a guest-only URL. Use file_deliver to save it directly in Windows."""
     ident, scope, host = transfer_scope(vm_id, transfer_id)
     await asyncio.to_thread(transfers.publish, transfer_id, **scope)
     network = await prepare_file_server(ident)
@@ -644,8 +646,19 @@ async def file_publish(transfer_id: str, vm_id: str | None = None) -> dict:
 
 
 @export_tool
+async def file_deliver(transfer_id: str, vm_id: str | None = None) -> dict:
+    """Save a file_publish transfer to the signed-in Windows user's Downloads with the guest helper.
+    Use the same vm_id. Returns the actual path after saving. Repeating creates a separate copy.
+    Use file_discard to free the staging slot after successful delivery.
+    """
+    return await control('transfer-deliver', vm_id=vm_id, transfer_id=transfer_id)
+
+
+@export_tool
 async def file_request_upload(vm_id: str | None = None) -> dict:
-    """Issue a guest-only URL for selecting and uploading one file in the selected VM browser."""
+    """Open the returned URL in the VM browser to choose a file for Windows -> MCP.
+    Once file_status shows ready, read with file_read_chunk and clean up with file_discard.
+    """
     ident, scope, host = transfer_scope(vm_id)
     network = await prepare_file_server(ident)
     with manager.edit() if ident else management_lock():
@@ -885,7 +898,10 @@ async def android_screen(endpoint_id: str) -> Image:
 
 @export_tool
 async def android_input(endpoint_id: str, event: dict) -> dict:
-    """Send an Android key, tap at native screenshot coordinates, or insert UTF-8 text in the focused field."""
+    """Send an Android key, tap at native screenshot coordinates, or insert UTF-8 text in the focused field.
+    Use {"key":"WakeUp"} before interacting with a sleeping display. Power toggles it. WakeUp leaves
+    authentication to the user. A screenshot can show the last frame even while Android is asleep.
+    """
     async with android_access.connect(manager, endpoint_id) as device:
         if set(event) == {'x', 'y'}:
             await device.event(dict(event, pressed=True), touch_id=9)
@@ -1081,14 +1097,16 @@ async def linux_tmux_send(endpoint_id: str, text: str = '', session: str = 'defa
 async def hermes_run(prompt: str, vm_ids: list[str] | None = None,
                      endpoint_ids: list[str] | None = None, timeout_seconds: int = 420,
                      agentmail_keys: bool = False) -> dict:
-    """Scope a Hermes task to selected devices. Set agentmail_keys to allow reading AgentMail key metadata."""
+    """Run a separate Hermes task with the shared console skill and only the selected devices.
+    No browser history or current screen is inherited. Set agentmail_keys to allow AgentMail key metadata.
+    """
     return await hermes_bridge.run_task(manager, tools, prompt, vm_ids or [], endpoint_ids or [], timeout_seconds,
                                         agentmail_keys=agentmail_keys)
 
 
 @export_tool
 async def hermes_inspect() -> dict:
-    """Inspect Hermes voice skill text, revision, rollback availability, image and configured model IDs.
+    """Inspect the shared Hermes console skill, revision, rollback availability, image and model IDs.
     Use hermes_evaluate for a simulated trial, then hermes_train to apply reviewed guidance.
     """
     return await asyncio.to_thread(training.inspect_skill, hermes_bridge.STATE)
@@ -1109,32 +1127,62 @@ async def hermes_evaluate(prompt: str, expected_tool: str | None = None, guidanc
                           expected_arguments=expected_arguments)
 
 
+async def update_hermes_skill(expected_revision, guidance=None, *, rollback=False):
+    state = hermes_bridge.STATE
+    result = await asyncio.to_thread(training.update, state, expected_revision, guidance, rollback=rollback)
+    if result.get('refresh_pending') or not (state / 'webapp').is_dir():
+        return result
+    # The Webapp and MCP run in different processes. Hermes owns the prompt
+    # cache and applies a refresh on the next turn, preserving active sessions.
+    try:
+        ids = await host('docker', 'ps', '--filter', 'label=' + training.webapp_label(state), '--quiet')
+    except (OSError, RuntimeError, TimeoutError):
+        result['refresh_pending'] = True
+        return result
+    refreshed = await asyncio.gather(*(
+        host('docker', 'exec', ident, '/opt/hermes/bin/hermes', 'sessions', 'refresh-prompts')
+        for ident in ids.splitlines()
+    ), return_exceptions=True)
+    if any(isinstance(item, BaseException) for item in refreshed):
+        result['refresh_pending'] = True
+    return result
+
+
 @export_tool
 async def hermes_train(guidance: str, expected_revision: str) -> dict:
-    """Append operator-approved instructions to the voice skill starting on the next turn.
+    """Append approved guidance for Hermes tasks, chat and delegated voice requests on their next turn.
     Pass the revision from hermes_inspect. Use reviewed plain text and never include secrets.
+    If refresh_pending is true the change was saved but a Webapp may need a restart. Do not repeat it.
     """
-    return await asyncio.to_thread(training.update, hermes_bridge.STATE, expected_revision, guidance)
+    return await update_hermes_skill(expected_revision, guidance)
 
 
 @export_tool
 async def hermes_rollback(expected_revision: str) -> dict:
-    """Undo the last Hermes voice skill change. Supply the current revision from hermes_inspect."""
-    return await asyncio.to_thread(training.update, hermes_bridge.STATE, expected_revision, rollback=True)
+    """Undo the last shared console skill change using the current revision from hermes_inspect.
+    If refresh_pending is true the undo was saved but a Webapp may need a restart. Do not repeat it.
+    """
+    return await update_hermes_skill(expected_revision, rollback=True)
 
 
 def stream_target(vm_id, endpoint_id=None, tab_id=None):
     if path := endpoint_walkthrough_path(vm_id, endpoint_id, tab_id):
-        return path, None, True
+        return StreamTarget(path, endpoint_id=endpoint_id, tab_id=tab_id)
     ident = target_id(vm_id)
     regular = managed_target(ident)
-    return target_path(ident), manager.vm_dir(regular) if regular else None, False
+    # A no-ID request uses the legacy control route even after the VM has been imported.
+    selected = ident
+    if selected is None:
+        selected = next((vm['id'] for vm in manager.read()['vms'].values()
+                         if vm.get('legacy_container') and not vm.get('deleting')), None)
+    return StreamTarget(target_path(ident), manager.vm_dir(regular) if regular else None, vm_id=selected)
 
 
 def create_mcp():
     mcp = FastMCP('Windows VM Console')
     for tool in tools:
         mcp.add_tool(tool)
+    mailbox.register(mcp, hermes_bridge.STATE)
     return mcp, install_live_stream(mcp, connection, stream_target)
 
 

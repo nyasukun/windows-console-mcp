@@ -1,5 +1,7 @@
 """Run the packaged Hermes Agent with a real Linux endpoint and local inference fixture."""
 import asyncio
+import base64
+import io
 import json
 import os
 import sys
@@ -10,17 +12,90 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from mcp import types
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.shared.memory import create_connected_server_and_client_session
+from PIL import Image as PILImage
 
 CONSOLE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(CONSOLE), str(CONSOLE / 'mcp')]
 import hermes_bridge
 import service
-from hermes.voice import object_result
+from hermes.voice import VoiceTools, object_result
 from vm_manager import VMManager
 
 
 class HermesE2E(unittest.IsolatedAsyncioTestCase):
+    async def test_voice_forwards_console_images_and_stream_metadata(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='hermes-vision-')))
+        provider = hermes_bridge.Provider('openrouter', 'mock-vision-key', 'openai/gpt-6.2-sol')
+        console = FastMCP('Synthetic console')
+
+        def frame(color, fmt):
+            data = io.BytesIO()
+            PILImage.new('RGB', (160, 90), color).save(data, format=fmt)
+            return Image(data=data.getvalue(), format=fmt)
+
+        @console.tool()
+        async def console_screen(vm_id: str) -> Image:
+            return frame('red', 'png')
+
+        @console.tool()
+        async def console_stream_next(stream_id: str) -> types.CallToolResult:
+            metadata = {'stream_id': stream_id, 'frame_sequence': 42, 'changed': True}
+            return types.CallToolResult(content=[
+                types.TextContent(type='text', text=json.dumps(metadata)),
+                frame('blue', 'jpeg').to_image_content(),
+            ])
+
+        requests = []
+        steps = [('console_screen', {'vm_id': '100000000001'}),
+                 ('console_stream_next', {'stream_id': 'fixture-stream'})]
+
+        def upstream(request):
+            payload = json.loads(request.content)
+            requests.append((str(request.url), payload))
+            if len(requests) > len(steps):
+                return model_reply(payload, {'content': 'Frames inspected'})
+            tool, arguments = steps[len(requests) - 1]
+            name = next(t['function']['name'] for t in payload['tools']
+                        if t['function']['name'].endswith('__' + tool))
+            return model_reply(payload, {'tool_calls': [{
+                'index': 0, 'id': tool, 'type': 'function',
+                'function': {'name': name, 'arguments': json.dumps(arguments)},
+            }]})
+
+        real_client = httpx.AsyncClient
+        transport = httpx.MockTransport(upstream)
+        with (patch.object(hermes_bridge, 'STATE', state),
+              patch.object(httpx, 'AsyncClient', side_effect=lambda **kw: real_client(transport=transport, **kw))):
+            async with create_connected_server_and_client_session(console) as session:
+                answer = await hermes_bridge.run_voice(provider, 'Inspect both frames.', VoiceTools(session))
+        self.assertEqual(answer, 'Frames inspected')
+        self.assertEqual(len(requests), 3)
+        for url, payload in requests:
+            self.assertEqual(url, 'https://openrouter.ai/api/v1/chat/completions')
+            self.assertEqual(payload['model'], 'openai/gpt-6.2-sol')
+        colors = [(255, 0, 0), (0, 0, 255)]
+        for (_, payload), (tool, _), color in zip(requests[1:], steps, colors, strict=True):
+            result = next(m['content'] for m in payload['messages']
+                          if m['role'] == 'tool' and m['tool_call_id'] == tool)
+            self.assertIsInstance(result, list)
+            image, = [part['image_url']['url'] for part in result if part['type'] == 'image_url']
+            mime, data = image.split(',', 1)
+            self.assertRegex(mime, r'^data:image/(png|jpeg);base64$')
+            with PILImage.open(io.BytesIO(base64.b64decode(data, validate=True))) as decoded:
+                self.assertEqual(decoded.size, (160, 90))
+                pixel = decoded.convert('RGB').getpixel((80, 45))
+                for value, expected in zip(pixel, color, strict=True):
+                    self.assertAlmostEqual(value, expected, delta=5)
+            if tool == 'console_stream_next':
+                text = ''.join(part['text'] for part in result if part['type'] == 'text')
+                # Hermes may wrap the stream metadata inside a JSON result string.
+                text = text.replace(r'\"', '"')
+                self.assertRegex(text, r'"stream_id"\s*:\s*"fixture-stream"')
+                self.assertRegex(text, r'"frame_sequence"\s*:\s*42')
+
     async def test_external_coaching_workflow(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='hermes-coaching-')))
         provider = hermes_bridge.Provider('openai', 'mock-coaching-key', 'gpt-4.1-mini')
@@ -30,7 +105,9 @@ class HermesE2E(unittest.IsolatedAsyncioTestCase):
         guidance = 'For the coaching fixture, identify the Linux machine as Cedar.'
         expected_reply = 'Cedar action simulated'
         lessons = []
+        scoped_lessons = []
         results = []
+        (state / 'workspace').mkdir()
 
         def upstream(request):
             self.assertEqual(str(request.url), provider.origin + '/chat/completions')
@@ -39,6 +116,11 @@ class HermesE2E(unittest.IsolatedAsyncioTestCase):
             names = [tool.get('function', {}).get('name', '') for tool in payload.get('tools', [])]
             start = next((name for name in names if name.endswith('__container_start')), None)
             messages = payload.get('messages', [])
+            if any(name.endswith('__selected_devices') for name in names):
+                self.assertIsNone(start)
+                self.assertFalse(any(name.endswith(('__vm_inventory', '__hermes_train')) for name in names))
+                scoped_lessons.append(guidance in json.dumps(messages))
+                return model_reply(payload, {'content': expected_reply})
             results.extend(str(m.get('content', '')) for m in messages if m.get('role') == 'tool')
             if not start or lessons:
                 return model_reply(payload, {'content': expected_reply})
@@ -79,8 +161,13 @@ class HermesE2E(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(after['rollback_available'])
             self.assertEqual(after['guidance'], guidance)
             self.assertIn(guidance, after['skill'])
+            task = await call('hermes_run', prompt='What name do we use for the fixture?')
+            self.assertEqual(task['response'], expected_reply)
+            self.assertEqual(scoped_lessons, [True])
             await call('hermes_rollback', expected_revision=after['revision'])
             self.assertEqual(await call('hermes_inspect'), before)
+            await call('hermes_run', prompt='What name do we use for the fixture?')
+            self.assertEqual(scoped_lessons, [True, False])
         self.assertEqual(controller.mock_calls, [])
 
     async def test_agent_uses_mcp_and_edits_project_workspace(self):

@@ -2,6 +2,7 @@ import {followWalkthrough} from './walkthrough.js';
 import {SpiceMainConn} from '/spice/main.js';
 import {sessionAPI} from './session_controls.js';
 import {startupLogs} from './startup_logs.js';
+import {registerSurface} from './hermes_surface.js';
 
 const $ = id => document.getElementById(id);
 const surface = $('surface'), frame = $('frame'), stage = $('stage'), display = $('display');
@@ -11,6 +12,7 @@ const heldKeys = new Set();
 let pendingPrintable;
 const sessionMenu = $('session-menu');
 const trigger = $('menu-trigger');
+let resumeGuestFocus = false, ignoreGuestComposition = false;
 const iconPaths = {
   monitor: 'M3 4h18v13H3z M8 21h8 M12 17v4',
   type: 'M3 6h12 M9 6v13 M6 19h6 M15 13h6 M18 10v9',
@@ -40,8 +42,39 @@ function returnToConsole() {
   sessionMenu.hidePopover();
   surface.focus({preventScroll:true});
 }
+
+function inHermes(node) {
+  return node instanceof Element && node.closest('#hermes-widget, #hermes-screen, #hermes-screen-open');
+}
+function hermesHasFocus() {
+  return inHermes(document.activeElement);
+}
+function suspendGuestForHermes(previous) {
+  // Hovering the launcher leaves the guest IME active. An actual interaction
+  // releases guest input before the browser can commit an old composition.
+  if (surface.contains(previous)) {
+    resumeGuestFocus = true;
+    if (composing) ignoreGuestComposition = true;
+    release();
+  }
+  if (document.pointerLockElement === surface) document.exitPointerLock();
+}
+document.addEventListener('pointerdown', e => {
+  if (inHermes(e.target)) suspendGuestForHermes(document.activeElement);
+}, true);
+document.addEventListener('focusin', e => {
+  if (inHermes(e.target)) suspendGuestForHermes(e.relatedTarget);
+});
+window.addEventListener('hermes:frame-focus', event => suspendGuestForHermes(event.detail));
+window.addEventListener('hermes:close', () => queueMicrotask(() => {
+  const panel = $('hermes-panel');
+  if (!resumeGuestFocus || (panel && !panel.hidden) || $('hermes-screen')?.hidden === false) return;
+  resumeGuestFocus = false;
+  const focused = document.activeElement;
+  if (focused === document.body || inHermes(focused)) ime.focus({preventScroll:true});
+}));
 document.addEventListener('keydown', e => {
-  if (e.ctrlKey && e.altKey && e.code==='Home' && !$('editor').open) {
+  if (e.ctrlKey && e.altKey && e.code==='Home' && !$('editor').open && !hermesHasFocus() && !inHermes(e.target)) {
     e.preventDefault();
     e.stopPropagation();
     release();
@@ -237,6 +270,7 @@ function flush() {
   if (lastSent!==stamp && send({op:'move',...position,seq:received})) lastSent=stamp;
 }
 function motion(e) {
+  if (hermesHasFocus()) return;
   position=coords(e); received++;
   $('marker').style.left=position.x/327.67+'%'; $('marker').style.top=position.y/327.67+'%';
   if (!animation) animation=requestAnimationFrame(flush);
@@ -248,7 +282,7 @@ surface.onmousemove=e=>{
   if (p.x!==position.x || p.y!==position.y) motion(e);
 };
 function button(e,down) {
-  if (e.button<0 || e.button>4) return;
+  if (e.button<0 || e.button>4 || (!down && hermesHasFocus())) return;
   e.preventDefault();
   if (down && composing) ime.blur();
   ime.focus({preventScroll:true});
@@ -265,7 +299,10 @@ surface.onpointerdown=e=>button(e,true);
 surface.onpointerup=e=>button(e,false);
 surface.onpointercancel=release;
 surface.oncontextmenu=e=>e.preventDefault();
-surface.addEventListener('wheel',e=>{e.preventDefault(); if(e.deltaY)send({op:'wheel',delta:e.deltaY});},{passive:false});
+surface.addEventListener('wheel',e=>{
+  if (hermesHasFocus()) return;
+  e.preventDefault(); if(e.deltaY)send({op:'wheel',delta:e.deltaY});
+},{passive:false});
 $('lock').onclick=async()=>{
   try {
     if (document.pointerLockElement) document.exitPointerLock();
@@ -296,13 +333,57 @@ function qcode(code){
   if (/^F([1-9]|1[0-2])$/.test(code)) return code.toLowerCase();
   return names[code];
 }
-async function paste(text){if(text) await request('paste',text);}
+
+function assistantKey(key) {
+  if (/^[a-z0-9]$/i.test(key)) return key.toLowerCase();
+  if (key === 'Meta') return 'meta_l';
+  if (['Alt', 'Shift', 'Control'].includes(key)) key += 'Left';
+  const value = qcode(key);
+  if (typeof value !== 'string') throw Error('未対応のキーです。');
+  return value;
+}
+const tablet = ({x, y}) => ({x: Math.round(x * 32767), y: Math.round(y * 32767)});
+registerSurface(() => ({
+  element: canvas, socket: input, ready: ready && !!canvas?.width && !!canvas.height,
+  busy: composing || heldKeys.size || surface.matches(':active'),
+  type: text => request('type', text),
+  key(chord, send, guard) {
+    const keys = chord.map(assistantKey);
+    const pressed = [];
+    try {
+      for (const key of keys) {
+        guard();
+        send({op:'key', key, down:true});
+        pressed.push(key);
+      }
+    } finally {
+      for (const key of pressed.reverse()) send({op:'key', key, down:false});
+    }
+  },
+  pointer(phase, at, right) {
+    if (phase === 'move') return {op:'move', ...tablet(at), seq:received};
+    return {op:'button', ...tablet(at), button:right ? 2 : 0, down:phase === 'down'};
+  },
+  async scroll(at, delta, send, guard) {
+    send({op:'move', ...tablet(at), seq:received});
+    // The QEMU bridge handles each wheel message as one detent.
+    const count = Math.max(1, Math.round(Math.abs(delta) / 100));
+    for (let i = 0; i < count; i++) {
+      if (i) await new Promise(resolve => setTimeout(resolve, 30));
+      guard();
+      send({op:'wheel', delta});
+    }
+  }
+}));
+
+async function paste(text){if(text && !hermesHasFocus()) await request('paste',text);}
 async function copy(){
   const result=request('copy').then(text=>text.replaceAll('\r\n','\n'));
   // Start the clipboard write while the click/shortcut still grants user activation.
   try { await navigator.clipboard.write([new ClipboardItem({'text/plain':result.then(s=>new Blob([s],{type:'text/plain'}))})]);
   } catch (error) {
     const text=await result;
+    if (hermesHasFocus()) return;
     $('compose').click(); $('draft').value=text; $('draft').select();
     notify('ブラウザで選択したテキストをコピーしてください'); return;
   }
@@ -310,7 +391,7 @@ async function copy(){
 }
 function report(p){p.catch(e=>notify(e.message));}
 surface.onkeydown=e=>{
-  if (composing || e.isComposing || e.keyCode===229 || e.key==='Process' || e.key==='Dead') return;
+  if (hermesHasFocus() || composing || e.isComposing || e.keyCode===229 || e.key==='Process' || e.key==='Dead') return;
   if (e.code==='Escape' && document.pointerLockElement===surface) {
     e.preventDefault();
     document.exitPointerLock();
@@ -326,7 +407,8 @@ surface.onkeydown=e=>{
     e.preventDefault(); release();
     if (e.code === 'KeyC') { if (!e.repeat) report(copy()); }
     else if (!e.repeat) report(navigator.clipboard.readText().then(paste).catch(err=>{
-      $('compose').click(); throw Error('入力欄に貼り付けて「Windows に送信」を押してください。');
+      if (!hermesHasFocus()) $('compose').click();
+      throw Error('入力欄に貼り付けて「Windows に送信」を押してください。');
     }));
     return;
   }
@@ -349,6 +431,7 @@ function placeIME() {
   ime.style.top='clamp(0px, var(--anchor-y, 50%), max(0px, 100% - '+ime.offsetHeight+'px))';
 }
 ime.addEventListener('compositionstart',()=>{
+  ignoreGuestComposition=false;
   composing=true;release();ime.classList.add('preedit');placeIME();
 });
 ime.addEventListener('compositionupdate',e=>{
@@ -358,11 +441,13 @@ ime.addEventListener('compositionupdate',e=>{
 ime.addEventListener('compositionend',e=>{
   composing=false;
   ime.classList.remove('preedit');
-  if (e.data) report(request('type',e.data));
+  if (e.data && !ignoreGuestComposition && !hermesHasFocus()) report(request('type',e.data));
+  ignoreGuestComposition=false;
   // Chrome may finish the editable element's own update after compositionend.
   setTimeout(()=>{if(!composing) ime.value='';},0);
 });
 ime.onbeforeinput=e=>{
+  if (hermesHasFocus()) { e.preventDefault(); return; }
   if (composing || e.isComposing || e.inputType!=='insertText' || !e.data) return;
   e.preventDefault();
   const key=pendingPrintable && qcode(pendingPrintable.code);

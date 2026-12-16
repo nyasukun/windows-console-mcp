@@ -1,4 +1,4 @@
-"""Container-only entry point for a one-shot Hermes task."""
+"""Container-only entry point for isolated Hermes tasks."""
 import asyncio
 from contextlib import suppress
 import json
@@ -46,29 +46,31 @@ async def run(request):
                       'api_key': 'windows-console-local', 'api_mode': 'chat_completions'},
             'tools': {'tool_search': {'enabled': 'off'}},
         }
+        # The offline custom relay cannot discover this model's image capability.
+        if request['model'] in ('openai/gpt-6.2-sol', 'gpt-6.2-sol'):
+            config['model']['supports_vision'] = True
         config['mcp_servers'] = {'windows_console': {'url': base + '/mcp/', 'transport': 'streamable-http'}}
+        config['skills'] = {'inline_shell': False}
         if request['voice']:
-            config['skills'] = {'inline_shell': False}
             config['platform_toolsets'] = {'cli': ['windows_console']}
-            config['mcp_servers']['windows_console']['tools'] = {
-                'prompts': False,
-            }
+            config['mcp_servers']['windows_console']['tools'] = {'prompts': False}
+            if request.get('screen'):
+                config['mcp_servers']['windows_console']['tools']['resources'] = False
             toolsets = ['--toolsets', 'windows_console']
         else:
             config['terminal'] = {'backend': 'local', 'cwd': '/workspace'}
             toolsets = ['--toolsets', 'terminal,file,windows_console']
-        skills = []
-        if request['voice']:
-            # Hermes loads launch skills from the profile before starting inference.
-            skill = HERMES_HOME / 'skills' / 'windows-console'
-            skill.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(Path(__file__).with_name('SKILL.md'), skill / 'SKILL.md')
-            skills = ['--skills', skill.name]
         (HERMES_HOME / 'config.yaml').write_text(json.dumps(config), encoding='utf-8')
         env = dict(os.environ, OPENAI_BASE_URL=base + '/provider/v1', OPENAI_API_KEY='windows-console-local',
                    HERMES_WRITE_SAFE_ROOT='/opt/data:/workspace')
+        if request.get('screen'):
+            from screen_guest import serve
+            return await serve(env)
+        skill = HERMES_HOME / 'skills' / 'windows-console'
+        skill.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path(__file__).with_name('SKILL.md'), skill / 'SKILL.md')
         agent = await asyncio.create_subprocess_exec('/opt/hermes/bin/hermes', 'chat', '--format', 'stream-json',
-            *toolsets, *skills, '--query-file', '-', env=env,
+            *toolsets, '--skills', skill.name, '--query-file', '-', env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=1024 * 1024)
         try:
             agent.stdin.write(request['prompt'].encode('utf-8'))
@@ -92,4 +94,6 @@ async def run(request):
 
 
 if __name__ == '__main__':
-    raise SystemExit(asyncio.run(run(json.load(sys.stdin))))
+    request = (dict(screen=True, voice=True, model=sys.argv[2])
+               if sys.argv[1:2] == ['--screen'] else json.load(sys.stdin))
+    raise SystemExit(asyncio.run(run(request)))

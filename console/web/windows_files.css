@@ -1,0 +1,61 @@
+#windows-files-open svg, #windows-files-close svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* Keep transfers inside the viewport of the scrollable guest display. */
+#stage, #windows-files-drop, #windows-files-panel { grid-area: 2 / 1; min-width: 0; min-height: 0 }
+#windows-files-drop:not([hidden]) {
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  margin: 10px;
+  pointer-events: none;
+  overflow: hidden;
+  border: 2px dashed var(--accent);
+  border-radius: 14px;
+  background: #0a191db3;
+  text-align: center;
+}
+#windows-files-drop div {
+  padding: 18px 24px;
+  background: var(--panel);
+  border: 1px solid #557b70;
+  border-radius: 12px;
+  box-shadow: 0 12px 40px #0005;
+}
+#windows-files-drop strong { font-size: 1.2rem; color: var(--accent) }
+[data-windows-destination] { display: block; margin-top: 4px; color: var(--muted); overflow-wrap: anywhere }
+#windows-files-panel:not([hidden]) {
+  z-index: 4;
+  place-self: start end;
+  display: flex;
+  flex-direction: column;
+  width: min(26rem, 100% - 24px);
+  max-height: min(26rem, 100% - 24px);
+  margin: 12px;
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 40px #0006;
+  line-height: 1.45;
+}
+#windows-files-panel header { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px }
+#windows-files-close { padding: 7px; color: var(--muted) }
+#windows-files-list { padding: 0; margin: 0; list-style: none; overflow: auto; overscroll-behavior: contain }
+#windows-files-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 10px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+#windows-files-panel [data-windows-destination], #windows-files-list span { font-size: 12px; color: var(--muted) }
+#windows-files-list progress, #windows-files-list span { grid-column: 1 / -1 }
+#windows-files-list progress { width: 100%; accent-color: var(--accent); height: 6px }
+#windows-files-list [data-state=done] span { color: var(--accent) }
+#windows-files-list [data-state=error] span { color: #ffc0b8 }

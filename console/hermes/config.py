@@ -45,6 +45,7 @@ class Provider:
 
 
 GPT_LIVE_MODELS = ('gpt-live-1.1', 'gpt-live-1')
+LIVE_URL = PROVIDERS['openai'] + '/live/sessions'
 
 
 @dataclass(frozen=True)

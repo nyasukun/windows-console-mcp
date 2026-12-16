@@ -1,0 +1,77 @@
+<div id="hermes-widget">
+  <button id="hermes-launcher" type="button" title="Hermes · ドラッグで移動、クリックでチャット・通話" aria-label="Hermes を開く" aria-controls="hermes-panel" aria-expanded="false">
+    <img src="/ui/hermes_mascot.svg" alt="" draggable="false" width="68" height="62">
+  </button>
+  <section id="hermes-panel" aria-label="Hermes Web アプリ" hidden>
+    <div class="hermes-head">
+      <button id="hermes-webapp" type="button" data-hermes-webapp aria-label="Hermes Web アプリを開く" title="Hermes Web アプリを新しいタブで開く">
+        <strong>Hermes</strong><span>Web アプリ</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 18 6M7 6h11v11"/></svg>
+      </button>
+      <span id="hermes-context">VM 管理</span>
+      <button type="button" id="hermes-expand" aria-label="小窓を拡大" aria-pressed="false" title="この画面内で拡大">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>
+      </button>
+      <button type="button" id="hermes-minimize" aria-label="パネルを最小化" title="最小化（通話は継続します）">
+        <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+    </div>
+    <p id="hermes-webapp-error" class="hermes-error" role="alert" hidden></p>
+    <div id="hermes-embed">
+      <progress id="hermes-loading" aria-label="Hermes に接続中"></progress>
+      <button id="hermes-retry" type="button" hidden>再接続</button>
+      <iframe id="hermes-frame" title="Hermes Web アプリ" referrerpolicy="no-referrer"
+              sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-downloads allow-popups allow-popups-to-escape-sandbox" hidden></iframe>
+    </div>
+    <div id="hermes-thread" hidden>
+      <div id="hermes-messages" role="status"></div>
+      <div id="hermes-chat-review"></div>
+    </div>
+  </section>
+  <form id="hermes-vm-draft" aria-labelledby="hermes-vm-heading" autocomplete="off" hidden>
+    <fieldset>
+      <legend id="hermes-vm-heading">Windows VM の作成案</legend>
+      <label class="field">VM 名
+        <input id="hermes-vm-name" required maxlength="80">
+      </label>
+      <label class="field">テンプレート
+        <select id="hermes-vm-template" required aria-describedby="hermes-vm-resources"></select>
+        <span class="meta" id="hermes-vm-resources"></span>
+      </label>
+      <label class="field">ローカルユーザー名（任意）
+        <input id="hermes-vm-username" maxlength="20" aria-describedby="hermes-vm-note">
+      </label>
+      <p id="hermes-vm-note" class="meta">ユーザー名を指定すると、Windows の初回セットアップ時にパスワードなしのローカル管理者を作成します。自動サインインは無効です。<span id="hermes-vm-network"></span></p>
+      <p id="hermes-vm-error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="button" id="hermes-vm-dismiss">見送る</button>
+        <button type="submit" id="hermes-vm-create" class="primary">VM を作成</button>
+      </div>
+    </fieldset>
+  </form>
+</div>
+<template id="hermes-screen-template">
+  <section id="hermes-screen" hidden aria-label="Hermes と画面共有">
+    <div class="screen-tools">
+      <strong id="hermes-screen-connection">接続中</strong>
+      <span id="hermes-screen-device"></span>
+      <label><input type="checkbox" id="hermes-screen-control">操作を許可</label>
+      <button type="button" id="hermes-screen-dock" title="上下を入れ替える" aria-label="上下を入れ替える">↕</button>
+      <button type="button" id="hermes-screen-close" title="画面共有と音声入力を終了" aria-label="画面共有と音声入力を終了">×</button>
+    </div>
+    <div id="hermes-screen-spoken"></div>
+    <details hidden><summary>回答全文</summary><div id="hermes-screen-answer"></div></details>
+    <div id="hermes-screen-state" aria-live="polite"></div>
+    <form autocomplete="off">
+      <button type="button" id="hermes-screen-mic" aria-pressed="false" title="音声で話す">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+        <span>マイク</span>
+      </button>
+      <input id="hermes-screen-query" aria-label="表示中の画面について Hermes に指示" maxlength="6000" placeholder="この画面について聞く…" required>
+      <button type="submit" id="hermes-screen-send" aria-label="送信" title="送信・指示を修正">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
+      </button>
+      <button type="button" id="hermes-screen-stop" title="処理を停止 (Esc)" aria-keyshortcuts="Escape" disabled>■ 停止</button>
+    </form>
+  </section>
+</template>

@@ -1,0 +1,191 @@
+@import url('./hermes_screen.css');
+#hermes-widget {
+  --edge: max(18px, env(safe-area-inset-right));
+  --bottom: max(16px, env(safe-area-inset-bottom));
+  --ink: #eef2ff;
+  --lavender: #bdcaff;
+  --border: #ffffff21;
+  --muted: #b2bcd2;
+  position: fixed;
+  z-index: 30;
+  bottom: calc(var(--bottom) + var(--lift, 0px));
+  right: var(--edge);
+  color: var(--ink);
+  font: 14px/1.6 system-ui, sans-serif;
+  color-scheme: dark;
+}
+#hermes-widget.in-session { --bottom: max(60px, env(safe-area-inset-bottom)) }
+#hermes-widget [hidden] { display: none !important }
+#hermes-widget p { margin: 0 }
+#hermes-widget button { cursor: pointer; font: inherit; white-space: nowrap }
+#hermes-widget button:disabled { opacity: .4; cursor: default }
+#hermes-widget :focus-visible { outline: 2px solid var(--lavender); outline-offset: 2px }
+#hermes-widget svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.8;
+}
+#hermes-widget #hermes-launcher {
+  display: block;
+  border: 0;
+  padding: 0;
+  border-radius: 50%;
+  background: transparent;
+  position: relative;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+#hermes-widget.positioned { inset: 0 auto auto 0 }
+#hermes-widget.dragging #hermes-launcher { cursor: grabbing }
+#hermes-widget.dragging #hermes-launcher img { animation: none; transform: scale(.96) }
+#hermes-launcher img {
+  display: block;
+  user-select: none;
+  filter: drop-shadow(0 4px 5px #0205184d) drop-shadow(0 0 12px #9da7ff33);
+  transition: transform 200ms ease;
+}
+#hermes-launcher:hover img, #hermes-launcher[aria-expanded=true] img { transform: translateY(-3px) rotate(-7deg) }
+#hermes-launcher:active img { transform: scale(.92) }
+#hermes-panel {
+  position: absolute;
+  bottom: calc(100% + var(--gap, 8px));
+  display: flex;
+  flex-direction: column;
+  width: min(480px, 100vw - 2 * var(--edge));
+  box-sizing: border-box;
+  border: 1px solid #ffffff30;
+  border-radius: 23px;
+  background: radial-gradient(ellipse at 12% -80px, #3f4774 0, transparent 245px), #1a2030;
+  box-shadow: inset 0 1px 0 #ffffff0a, 0 14px 50px #04071959, 0 4px 12px #04071926;
+  transform-origin: var(--anchor) bottom;
+  animation: hermes-open .17s ease-out;
+}
+#hermes-panel::after {
+  content: ''; position: absolute; bottom: -12px; left: var(--anchor);
+  translate: -50% 0; width: 68px; height: 12px;
+}
+#hermes-panel.opens-below {
+  top: calc(100% + var(--gap)); bottom: auto;
+  transform-origin: var(--anchor) top;
+}
+#hermes-panel.opens-below::after { top: -12px; bottom: auto }
+#hermes-panel.beside {
+  top: var(--side-top); bottom: auto; width: var(--side-width);
+  transform-origin: right var(--anchor);
+}
+#hermes-panel.beside::after {
+  top: var(--anchor); bottom: auto; left: 100%; translate: 0 -50%;
+  width: 12px; height: 62px;
+}
+#hermes-panel.beside.opens-right { transform-origin: left var(--anchor) }
+#hermes-panel.beside.opens-right::after { left: -12px }
+#hermes-panel.expanded {
+  top: var(--side-top); bottom: auto; width: var(--side-width); height: 100dvh;
+  transform-origin: center;
+}
+#hermes-panel.expanded::after { display: none }
+#hermes-panel.expanded #hermes-embed { flex: 1 }
+#hermes-panel #hermes-expand[aria-pressed="true"] { background: #ffffff18; color: var(--ink) }
+#hermes-panel button {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  padding: 0; border: 0; color: var(--muted); background: transparent; border-radius: 50%;
+}
+#hermes-panel button:not(:disabled):hover { background: #ffffff12; color: white }
+.hermes-head { display: flex; align-items: center; padding: 11px 10px 6px; gap: 4px; container-type: inline-size }
+.hermes-head strong { font-size: 16px; letter-spacing: -.02em }
+#hermes-panel #hermes-webapp {
+  width: auto; padding: 0 8px; gap: 5px; border-radius: 12px; font-size: 12px;
+  color: var(--lavender); background: #93aeff14;
+}
+#hermes-panel #hermes-webapp:hover { background: #93aeff2b; color: white }
+#hermes-webapp strong { color: var(--ink) }
+#hermes-widget #hermes-webapp svg { width: 16px; height: 16px }
+@container (max-width: 295px) {
+  #hermes-webapp span { display: none }
+}
+@container (max-width: 230px) {
+  #hermes-panel #hermes-webapp { padding-inline: 3px; gap: 1px }
+  #hermes-webapp strong { font-size: 14px }
+  #hermes-panel #hermes-context { margin-left: 0; padding-inline: 3px }
+}
+#hermes-context {
+  margin: 0 auto 0 5px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: #cbd6fa;
+  background: #93aeff19;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hermes-head button { width: 34px; height: 34px }
+#hermes-thread { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 8px 17px 13px }
+#hermes-embed {
+  height: 638px; min-height: 0; margin: 4px 6px 6px; display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  overflow: hidden; border-radius: 16px; background: #121725;
+}
+#hermes-frame, #hermes-loading, #hermes-retry { grid-area: 1 / 1 }
+#hermes-frame { width: 100%; height: 100%; border: 0; background: #121725 }
+#hermes-loading { place-self: center; width: 96px; height: 5px; accent-color: var(--lavender) }
+#hermes-panel #hermes-retry { z-index: 1; place-self: center; border-radius: 12px; padding: 8px 16px; color: var(--lavender); background: #303e62 }
+#hermes-messages { overflow-wrap: anywhere }
+.hermes-error { color: #ffbeba }
+#hermes-widget #hermes-webapp-error { margin-inline: 12px; max-height: 4em; overflow: auto; overflow-wrap: anywhere }
+#hermes-webapp-open-error { overflow-wrap: anywhere; margin-bottom: 12px }
+.heading-actions #hermes-webapp-open { color: #d5ddff; border-color: #6776aa }
+#hermes-panel.compact .hermes-head { padding-block: 0 }
+#hermes-panel.compact #hermes-thread { padding-block: 3px }
+#hermes-vm-draft .actions { display: flex; justify-content: end; gap: .6rem }
+#hermes-widget #hermes-vm-draft button {
+  padding: 7px 13px; border: 1px solid #485675; background: #2b354b; color: var(--ink); border-radius: 9px;
+}
+#hermes-widget #hermes-vm-draft button.primary {
+  background: var(--lavender); color: #162343; font-weight: 600;
+}
+#hermes-widget #hermes-vm-draft button:hover { filter: brightness(1.12) }
+#hermes-widget .meta { font-size: 12px; color: var(--muted); overflow-wrap: anywhere }
+#hermes-vm-draft { margin-top: 1rem; padding: .9rem 0; border-block: 1px solid var(--border) }
+#hermes-vm-draft fieldset { display: grid; gap: .65rem; margin: 0; padding: 0; border: 0; min-inline-size: 0 }
+#hermes-chat-review form { margin-top: 10px; padding: 10px 0 0; border-bottom: 0 }
+#hermes-chat-review form fieldset { gap: 7px }
+#hermes-vm-draft legend { padding: 0; margin-bottom: .5rem; font-weight: 650 }
+#hermes-vm-draft .field { display: grid; gap: 4px; min-width: 0; color: var(--muted) }
+#hermes-vm-draft :is(input,select) {
+  padding: 6px 8px; width: 100%; min-width: 0; background: #101520; border: 1px solid #485670;
+  border-radius: 6px; color: var(--ink); font: inherit;
+}
+#hermes-vm-error { color: #ffd0d0; white-space: pre-wrap; overflow-wrap: anywhere }
+@keyframes hermes-open { from { opacity: 0; transform: translateY(5px) scale(.97) } }
+@media (max-width: 540px), (max-height: 540px) {
+  #hermes-widget, #hermes-widget.in-session { --edge: max(10px, env(safe-area-inset-right)); --bottom: max(8px, env(safe-area-inset-bottom)) }
+  #hermes-launcher img { width: 56px; height: 50px }
+}
+@media (prefers-reduced-motion: reduce) {
+  #hermes-widget * { animation: none !important; transition: none !important }
+}
+
+.hermes-webapp-page {
+  margin: 0; padding: 20px; box-sizing: border-box; min-height: 100dvh;
+  display: grid; place-items: center; text-align: center; overflow-wrap: anywhere;
+  background: #101520; color: #eef2ff; font: 16px/1.6 system-ui, sans-serif;
+}
+.hermes-webapp-page main { max-width: 26rem }
+.hermes-webapp-page h1 { font-size: 1.6rem; margin: 12px 0 }
+.hermes-webapp-page p:not(.hermes-error) { margin: 0; color: #b2bcd2 }
+.hermes-webapp-page button {
+  margin: 24px 0; padding: 10px 18px; font: inherit; font-weight: 600; cursor: pointer;
+  color: #162343; background: #bdcaff; border: 0; border-radius: 10px;
+}
+.hermes-webapp-page button:hover { background: #dae2ff }
+.hermes-webapp-page button:disabled { opacity: .6; cursor: wait }
+.hermes-webapp-page a { display: block; color: #bdcaff; font-size: .9rem; text-underline-offset: 4px }

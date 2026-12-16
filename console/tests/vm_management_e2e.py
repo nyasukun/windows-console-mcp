@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
@@ -19,12 +20,16 @@ from playwright.async_api import async_playwright, expect
 CONSOLE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CONSOLE))
 import server
+import hermes_bridge
+import sse_connection
 from vm_manager import VMManager
 
 
 class ManagementE2E(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='windows-e2e-')))
+        self.enterContext(patch.object(hermes_bridge, 'STATE', root / 'hermes'))
+        self.enterContext(patch.object(sse_connection, 'SERVICE_STATE', root / 'service'))
         media = root / 'iso'
         media.mkdir()
         legacy = root / 'legacy'
@@ -217,6 +222,43 @@ class ManagementE2E(unittest.IsolatedAsyncioTestCase):
         await library.get_by_role('button', name='削除', exact=True).click()
         await expect(library.get_by_text('Windows 11 テスト', exact=True)).to_have_count(0)
         self.assertFalse((await self.call('vm_inventory'))['images'])
+
+    async def test_opencode_remote_setup_uses_published_address_and_certificate_only(self):
+        page = self.page
+        await page.context.grant_permissions(['clipboard-read', 'clipboard-write'], origin=self.base)
+        url = 'https://192.168.11.3:6284/sse'
+        await page.route('**/api/mcp/sse', lambda route: route.fulfill(json={'url': url}))
+        await page.route('**/api/mcp/sse/certificate', lambda route: route.fulfill(
+            status=200, headers={'X-Certificate-SHA256': 'ab' * 32}))
+        await page.get_by_role('button', name='AIエージェントで操作', exact=True).click()
+        guide = page.get_by_role('dialog', name='AIエージェントで操作')
+        await expect(guide.locator('#sse-url')).to_have_text(url)
+        await guide.get_by_text('OpenCode 2.x の接続設定', exact=True).click(timeout=3000)
+        await guide.get_by_role('button', name='OpenCode 2.x の設定をコピー').click()
+        config = json.loads(await page.evaluate('navigator.clipboard.readText()'))
+        remote = config['mcp']['servers']['windows-console']
+        self.assertEqual(remote['url'], 'https://192.168.11.3:6284/mcp')
+        self.assertFalse(remote['oauth'])
+        self.assertEqual(remote['headers'], {'Authorization': 'Bearer {env:WINDOWS_CONSOLE_MCP_TOKEN}'})
+        await guide.get_by_role('button', name='Mac 用の接続コマンドをコピー').click()
+        command = await page.evaluate('navigator.clipboard.readText()')
+        self.assertIn('192.168.11.3:6284', command)
+        self.assertIn('ab' * 32, command)
+        self.assertNotIn('WINDOWS_CONSOLE_MCP_TOKEN', command)
+        self.assertNotIn('REJECT_UNAUTHORIZED', command)
+        proc = await asyncio.create_subprocess_exec('bash', '-n', stdin=asyncio.subprocess.PIPE)
+        await proc.communicate(command.encode())
+        self.assertEqual(proc.returncode, 0)
+        await guide.get_by_role('button', name='ターミナルでの起動コマンドをコピー').click(timeout=2500)
+        foreground = await page.evaluate('navigator.clipboard.readText()')
+        self.assertIn('192.168.11.3:6284/mcp', foreground)
+        self.assertIn('ab' * 32, foreground)
+        self.assertIn('serve --service --hostname 127.0.0.1', foreground)
+        self.assertNotIn('service set env', foreground)
+        self.assertNotIn('WINDOWS_CONSOLE_MCP_TOKEN', foreground)
+        proc = await asyncio.create_subprocess_exec('bash', '-n', stdin=asyncio.subprocess.PIPE)
+        await proc.communicate(foreground.encode())
+        self.assertEqual(proc.returncode, 0)
 
     async def test_agent_guide_from_empty_inventory(self):
         page = self.page

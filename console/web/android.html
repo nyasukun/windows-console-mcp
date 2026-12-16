@@ -12,18 +12,27 @@
   <script type="module" src="/ui/session_controls.js"></script>
   <link rel="stylesheet" href="/ui/walkthrough.css">
   <link rel="stylesheet" href="/ui/apk_install.css">
+  <link rel="stylesheet" href="/ui/hermes.css">
+  <script type="module" src="/ui/hermes_chat.js"></script>
 </head>
-<body>
+<body data-endpoint-kind="android">
   <header class="session-header"><strong data-session-name>Android</strong><span id="status" role="status">接続中</span><div data-session-controls role="group" aria-label="共通のコンソール操作"></div></header>
   <main class="device-console">
     <section id="android-view" aria-label="Androidの画面">
       <div id="startup-log" class="startup-log-panel" hidden></div>
       <canvas id="android-frame" aria-label="Androidのタッチ画面" hidden></canvas>
+      <button type="button" id="android-sleep" hidden>
+        <strong>画面が消灯しています</strong>
+        <span>タップして画面を起こす</span>
+      </button>
       <textarea id="android-input" class="remote-input" rows="1" wrap="off" autocomplete="off"
         autocapitalize="off" spellcheck="false" aria-label="Androidへのキーボード・IME入力"></textarea>
     </section>
     <aside class="device-controls" aria-label="Android操作">
       <h1>Android操作</h1>
+      <div class="button-group">
+        <button type="button" id="android-wake" disabled>画面を起こす</button>
+      </div>
       <div class="button-group" role="group" aria-label="ナビゲーション">
         <button type="button" data-key="GoBack" disabled>戻る</button>
         <button type="button" data-key="GoHome" disabled>ホーム</button>

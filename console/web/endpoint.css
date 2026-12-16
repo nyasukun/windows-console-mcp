@@ -72,6 +72,16 @@ button:hover { background: #324561 }
   grid-template: minmax(0, 1fr) / minmax(0, 1fr); background: #080c14;
 }
 #android-frame { max-inline-size: 100%; max-block-size: 100%; user-select: none; touch-action: none }
+#android-sleep {
+  position: absolute; inset: 0; z-index: 3; width: 100%; border: 0; border-radius: 0;
+  background: #080c14; color: #e7eeff;
+}
+#android-sleep span { display: block; margin-top: .55rem; color: #a9caff }
+#android-sleep:hover span { text-decoration: underline }
+#android-sleep:focus-visible { outline-offset: -3px }
+#android-wake { background: #263e63; border-color: #5074aa; color: #e1edff }
+#android-wake:hover:not(:disabled) { background: #324f7c }
+.device-controls button:disabled { cursor: default; opacity: .55 }
 .device-controls { min-height: 0; overflow: auto; padding: 1rem; border-inline-start: 1px solid var(--line) }
 .device-controls h1 { font-size: 1rem; margin: 0 0 .75rem }
 .device-controls .button-group { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .75rem }

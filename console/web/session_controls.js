@@ -3,6 +3,7 @@ import {startupLogs} from './startup_logs.js';
 
 const match = location.pathname.match(/^\/(vms|endpoints)\/([0-9a-f]{12})\/console\/$/);
 export const sessionAPI = match ? '/api/' + match[1] + '/' + match[2] : undefined;
+export let sessionTarget;
 
 const toolbar = document.querySelector('[data-session-controls]');
 if (toolbar) {
@@ -38,7 +39,7 @@ if (toolbar) {
   }
 
   if (sessionAPI) {
-    const target = fetch(sessionAPI + '/session').then(async response => {
+    sessionTarget = fetch(sessionAPI + '/session').then(async response => {
       if (!response.ok) throw Error('端末情報を読み込めません');
       const item = await response.json();
       name.textContent = item.name;
@@ -69,7 +70,7 @@ if (toolbar) {
       logs.show();
     });
     button('AIエージェントで操作', async () => {
-      const item = await target;
+      const item = await sessionTarget;
       if (!item) throw Error('端末情報を読み込めません');
       await openAgentGuide(item);
     });

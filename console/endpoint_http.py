@@ -24,6 +24,62 @@ from endpoint_walkthrough import CHROME_TAB_SCOPE, ENDPOINT_SCOPE, EndpointWalkt
 
 
 ENDPOINT_ADMIN = web.AppKey('endpoint_admin')
+CHROME_PICKER = (ROOT / 'chrome_picker.js').read_text(encoding='utf-8')
+
+
+async def install_chrome_picker(browser, session=None):
+    # Page.enable covers later navigations. runImmediately covers existing documents.
+    await browser.send('Page.enable', {}, session=session)
+    await browser.send('Page.addScriptToEvaluateOnNewDocument', {
+        'worldName': 'windows-console-picker', 'source': CHROME_PICKER, 'runImmediately': True,
+    }, session=session)
+    # Chrome may render an embedded form in a separate process. Attach only
+    # to descendant frames, without pausing their page loads.
+    await browser.send('Target.setAutoAttach', {
+        'autoAttach': True, 'waitForDebuggerOnStart': False, 'flatten': True, 'filter': [{'type': 'iframe'}],
+    }, session=session)
+
+
+async def send_android_frames(source, send_frame):
+    # Send the first image immediately. While sending or waiting for the next
+    # 30 Hz slot, retain only the newest image, even if the display goes idle.
+    frames = aiter(source)
+    async for frame in frames:
+        if frame.image:
+            break
+    else:
+        return
+
+    pending = None
+    changed = asyncio.Event()
+
+    async def collect():
+        nonlocal pending
+        try:
+            async for update in frames:
+                if update.image:
+                    pending = update
+                    changed.set()
+        finally:
+            changed.set()
+
+    loop = asyncio.get_running_loop()
+    reader = asyncio.create_task(collect())
+    try:
+        while frame is not None:
+            deadline = loop.time() + 1 / 30
+            await send_frame(frame)
+            if not reader.done():
+                await changed.wait()
+            delay = deadline - loop.time()
+            if pending is not None and delay > 0:
+                await asyncio.sleep(delay)
+            frame, pending = pending, None
+            changed.clear()
+        await reader
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
 
 
 def viewport_options(event):
@@ -94,8 +150,10 @@ def install(app, manager):
             item = manager.session_target(request.match_info['resource'], request.match_info['ident'])
         except (ValueError, RuntimeError) as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
-        return web.json_response({key: item[key] for key in ('id', 'name', 'kind') if key in item},
-                                 headers={'Cache-Control': 'no-store'})
+        info = {key: item[key] for key in ('id', 'name', 'kind') if key in item}
+        if 'hermes_screen' in request.app.router:
+            info['hermes_screen'] = True
+        return web.json_response(info, headers={'Cache-Control': 'no-store'})
 
     async def install_android_apk(request):
         if request.content_type != 'application/octet-stream':
@@ -139,24 +197,21 @@ def install(app, manager):
                 track = walkthroughs.scope(endpoint_id)
                 await ws.prepare(request)
 
-                async def send():
-                    last = 0
+                async def send_frame(frame):
                     nonlocal geometry
-                    async for frame in device.frames():
-                        now = asyncio.get_running_loop().time()
-                        if not frame.image or now - last < 1 / 30:
-                            continue
-                        current = frame.format.rotation.rotation
-                        if geometry is None or current != geometry[2]:
-                            picture = await device.screenshot()
-                            width, height = sorted((picture.format.width, picture.format.height))
-                            if not width or not height:
-                                continue
-                            geometry = (width, height, current)
-                            track.observe(ws, geometry)
-                            await ws.send_json(dict(width=width, height=height, rotation=current))
-                        await ws.send_bytes(frame.image)
-                        last = now
+                    current = frame.format.rotation.rotation
+                    if geometry is None or current != geometry[2]:
+                        picture = await device.screenshot()
+                        width, height = sorted((picture.format.width, picture.format.height))
+                        if not width or not height:
+                            return
+                        geometry = (width, height, current)
+                        track.observe(ws, geometry)
+                        await ws.send_json(dict(width=width, height=height, rotation=current))
+                    await ws.send_bytes(frame.image)
+
+                async def send():
+                    await send_android_frames(device.frames(), send_frame)
 
                 async def receive():
                     nonlocal touching
@@ -165,6 +220,9 @@ def install(app, manager):
                             continue
                         try:
                             event = message.json()
+                            if event == {'op': 'display_state'}:
+                                await ws.send_json({'awake': await device.display_awake()})
+                                continue
                             await device.event(event, touch_id)
                             if 'pressed' in event:
                                 touching = dict(event, pressed=False) if event['pressed'] else None
@@ -282,6 +340,9 @@ def install(app, manager):
                     track.observe(ws, geometry)
                 options = {'format': 'jpeg', 'quality': 78}
                 first = await browser.call('Page.captureScreenshot', options)
+                # Register after the last call() so it cannot consume frame attachment events.
+                if not readonly:
+                    await install_chrome_picker(browser)
                 start = await browser.send('Page.startScreencast', options)
                 await ws.prepare(request)
                 await ws.send_bytes(base64.b64decode(first['data']))
@@ -294,6 +355,10 @@ def install(app, manager):
                         event = message.json()
                         if event.get('id') == start and 'error' in event:
                             raise ValueError(event['error']['message'])
+                        if not readonly and event.get('method') == 'Target.attachedToTarget':
+                            if event['params']['targetInfo']['type'] == 'iframe':
+                                await install_chrome_picker(browser, event['params']['sessionId'])
+                            continue
                         if event.get('method') != 'Page.screencastFrame':
                             continue
                         frame = event['params']

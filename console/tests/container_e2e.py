@@ -504,15 +504,131 @@ services:
         else:
             self.fail(f'Android did not receive the English and Japanese text: {values}')
 
+    async def test_android_wake_before_first_frame_and_swipe_between_frames(self):
+        item = self.manager.create_endpoint('Android input fixture', 'android')
+        page = self.page
+        actions = asyncio.Queue()
+        connected = asyncio.get_running_loop().create_future()
+
+        def display(ws):
+            def record(data):
+                event = json.loads(data)
+                if 'op' not in event:
+                    actions.put_nowait(event)
+            ws.on_message(record)
+            connected.set_result(ws)
+
+        await page.route_web_socket('**/android/display', display)
+        await page.goto(self.base + f'/endpoints/{item["id"]}/console/')
+        ws = await asyncio.wait_for(connected, 5)
+        await expect(page.locator('#android-frame')).to_be_hidden()
+        await page.locator('#android-wake').click()
+        self.assertEqual(await asyncio.wait_for(actions.get(), 2), {'key': 'WakeUp'})
+
+        frame = io.BytesIO()
+        Image.new('RGB', (150, 300)).save(frame, 'PNG')
+        ws.send(json.dumps(dict(width=150, height=300, rotation=0)))
+        ws.send(frame.getvalue())
+        canvas = page.locator('#android-frame')
+        await expect(canvas).to_be_visible()
+        box = await canvas.bounding_box()
+        await page.mouse.move(box['x'] + 75, box['y'] + 258)
+        await page.mouse.down()
+        # Hold the animation callback until the gesture has ended.
+        await page.evaluate('''() => {
+            const callbacks = [];
+            const original = window.requestAnimationFrame;
+            window.requestAnimationFrame = cb => callbacks.push(cb);
+            window.flushFrames = () => {
+                window.requestAnimationFrame = original;
+                callbacks.forEach(cb => cb(performance.now()));
+            };
+        }''')
+        await page.mouse.move(box['x'] + 75, box['y'] + 62)
+        await page.mouse.up()
+        await page.evaluate('flushFrames()')
+        for y, pressed in [(258, True), (62, True), (62, False)]:
+            self.assertEqual(await asyncio.wait_for(actions.get(), 2), {'x': 75, 'y': y, 'pressed': pressed})
+
+    @unittest.skipUnless(os.getenv('WINDOWS_ANDROID_E2E') == '1', 'requires the NVIDIA Android image')
+    async def test_android_console_wakes_sleeping_guest(self):
+        item = await self.tool('container_create', name='Android wake fixture', kind='android')
+        ident = item['id']
+        await self.tool('container_start', endpoint_id=ident)
+        adb = ('exec', '--user', '1300:1301', '--env', 'HOME=/home/androidusr',
+               self.manager.endpoint_name(ident), 'adb')
+
+        async def android(*args, timeout=15):
+            return await asyncio.to_thread(self.manager.docker, *adb, *args, timeout=timeout)
+
+        async def wakefulness():
+            output = await android('shell', 'dumpsys', 'power')
+            match = re.search(r'(?m)^\s*mWakefulness=(\w+)', output)
+            return match[1] if match else None
+
+        async def wait_for_power(*states):
+            state = None
+            try:
+                async with asyncio.timeout(15):
+                    while (state := await wakefulness()) not in states:
+                        await asyncio.sleep(.2)
+            except TimeoutError:
+                self.fail(f'Expected Android wakefulness {states}, found {state!r}')
+
+        async def sleep_guest():
+            await android('shell', 'input', 'keyevent', 'KEYCODE_SLEEP')
+            await wait_for_power('Asleep', 'Dozing')
+
+        await android('wait-for-device', timeout=50)
+        async with asyncio.timeout(45):
+            while await android('shell', 'getprop', 'sys.boot_completed') != '1':
+                await asyncio.sleep(.5)
+        await android('shell', 'settings', 'put', 'system', 'screen_off_timeout', '300000')
+
+        await sleep_guest()
+        page = self.page
+        await page.goto(self.base + f'/endpoints/{ident}/console/')
+        await expect(page.locator('#android-frame')).to_be_visible(timeout=45000)
+        await wait_for_power('Awake')
+        wake = page.locator('#android-wake')
+        asleep = page.locator('#android-sleep')
+        await expect(wake).to_be_visible()
+        await expect(asleep).to_be_hidden()
+
+        await wake.click()
+        # Wait long enough for a mistaken power toggle to reach the guest.
+        deadline = asyncio.get_running_loop().time() + 2
+        while asyncio.get_running_loop().time() < deadline:
+            self.assertEqual(await wakefulness(), 'Awake')
+            await asyncio.sleep(.2)
+
+        await sleep_guest()
+        await expect(asleep).to_be_visible()
+        await expect(wake).to_be_visible()
+        await wake.click()
+        await wait_for_power('Awake')
+        await expect(asleep).to_be_hidden()
+        await expect(wake).to_be_visible()
+
+        await sleep_guest()
+        await expect(asleep).to_be_visible()
+        await self.tool('android_input', endpoint_id=ident, event={'key': 'WakeUp'})
+        await wait_for_power('Awake')
+        await expect(asleep).to_be_hidden()
+
     @unittest.skipUnless(os.getenv('WINDOWS_ANDROID_E2E') == '1', 'requires the NVIDIA Android image')
     async def test_android_management_screen_and_input(self):
         item = await self.connect_ui('Android fixture', 'android')
         await self.tool('container_start', endpoint_id=item['id'])
         sent = []
 
+        def record_touch(payload):
+            if isinstance(payload, str) and 'pressed' in (event := json.loads(payload)):
+                sent.append(event)
+
         def track_socket(ws):
             if ws.url.endswith('/android/display'):
-                ws.on('framesent', lambda payload: sent.append(payload))
+                ws.on('framesent', record_touch)
 
         self.page.on('websocket', track_socket)
         await self.page.goto(self.base + f'/endpoints/{item["id"]}/console/')
@@ -525,14 +641,15 @@ services:
         await self.page.mouse.move(bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 3, steps=5)
         await self.page.mouse.up()
         async with asyncio.timeout(3):
-            while not sent or json.loads(sent[-1]).get('pressed') is not False:
+            while not sent or sent[-1]['pressed'] is not False:
                 await asyncio.sleep(.02)
-        events = [json.loads(payload) for payload in sent]
-        self.assertGreaterEqual(len(events), 2)
-        self.assertTrue(events[0]['pressed'])
-        self.assertFalse(events[-1]['pressed'])
+        self.assertGreaterEqual(len(sent), 3)
+        self.assertTrue(sent[0]['pressed'])
+        self.assertFalse(sent[-1]['pressed'])
         self.assertTrue(all(type(event['x']) is int and type(event['y']) is int
-                            and event['x'] >= 0 and event['y'] >= 0 for event in events))
+                            and event['x'] >= 0 and event['y'] >= 0 for event in sent))
+        start = sent[0]['x'], sent[0]['y']
+        self.assertTrue(any(event['pressed'] and (event['x'], event['y']) != start for event in sent[1:-1]), sent)
         await expect(self.page.locator('#status')).to_have_text('接続済み')
         self.assertTrue(await self.page.evaluate('''
             document.querySelector('#android-frame').getBoundingClientRect().right <=
@@ -903,6 +1020,83 @@ services:
             await original_tab.click()
             await expect(back).to_be_enabled()
 
+    async def test_chrome_dropdown_in_screencast(self):
+        item = await self.tool('container_create', name='Dropdown fixture', kind='browser')
+        ident = item['id']
+        await self.tool('container_start', endpoint_id=ident)
+        tab = (await self.tool('browser_tabs', endpoint_id=ident))[0]
+        fixture = """
+            <title>Dropdown</title>
+            <select style="position:absolute;left:40px;top:40px;height:32px">
+              <option>First</option><option disabled>Disabled option with a long label</option>
+              <option style="background:rgb(0,180,70)">Third</option>
+            </select>
+            <script>
+              for (const type of ['input', 'change']) {
+                document.querySelector('select').addEventListener(type, event => {
+                  if (event.isTrusted) document.title += ' ' + type + '-' + event.target.value;
+                });
+              }
+            </script>
+        """
+        page = self.page
+        async with endpoint_access.devtools(self.manager, ident, tab['id']) as remote:
+            await remote.call('Page.navigate', {'url': 'data:text/html,' + quote(fixture)})
+        await page.goto(self.base + f'/endpoints/{ident}/console/')
+        frame = page.locator('#page-frame')
+        await expect(frame).to_be_visible(timeout=20000)
+        await page.wait_for_function('document.querySelector("#page-frame").width === innerWidth')
+        # A native popup can be open in Chrome yet missing from the actual JPEG stream.
+        # Locate the third option in the viewer's pixels, not via the guest DOM.
+        find_option = """() => {
+            const ctx = document.querySelector('#page-frame').getContext('2d');
+            const pixels = ctx.getImageData(190, 74, 1, 150).data;
+            for (let i = 0; i < pixels.length; i += 4) {
+                if (pixels[i] < 50 && pixels[i + 1] > 140 && pixels[i + 2] < 110) return 74 + i / 4 + 6;
+            }
+        }"""
+
+        async def choose_third():
+            await frame.click(position={'x': 190, 'y': 55})
+            option_y = await page.wait_for_function(find_option, timeout=5000)
+            await frame.click(position={'x': 190, 'y': await option_y.json_value()})
+
+        selected = page.get_by_role('tab', name='Dropdown input-Third change-Third', exact=True)
+        await choose_third()
+        await expect(selected).to_be_visible()
+
+        # Also cover future documents in the same display session and cancellation.
+        await page.get_by_role('button', name='再読み込み', exact=True).click()
+        await expect(page.get_by_role('tab', name='Dropdown', exact=True)).to_be_visible()
+        await frame.click(position={'x': 190, 'y': 55})
+        await page.wait_for_function(find_option, timeout=5000)
+        await page.keyboard.press('Escape')
+        await page.wait_for_function(f'() => !({find_option})()', timeout=5000)
+        await page.keyboard.press('Alt+ArrowDown')
+        await page.wait_for_function(find_option, timeout=5000)
+        await page.keyboard.press('ArrowDown')
+        await page.keyboard.press('Enter')
+        await expect(selected).to_be_visible()
+
+        # A sandboxed frame can have its own renderer and DevTools session.
+        async with endpoint_access.devtools(self.manager, ident, tab['id']) as remote:
+            await remote.call('Runtime.evaluate', {'expression': """
+                const form = document.createElement('iframe');
+                form.sandbox = 'allow-scripts';
+                form.style.cssText = 'position:fixed;inset:0;border:0;height:300px';
+                const select = document.querySelector('select');
+                select.setAttribute('onchange', "parent.postMessage(this.value, '*')");
+                form.srcdoc = select.outerHTML;
+                form.onload = () => document.title = 'Embedded form';
+                window.onmessage = event => {
+                    if (event.source === form.contentWindow) document.title = 'Embedded ' + event.data;
+                };
+                document.body.replaceChildren(form);
+            """})
+        await expect(page.get_by_role('tab', name='Embedded form', exact=True)).to_be_visible()
+        await choose_third()
+        await expect(page.get_by_role('tab', name='Embedded Third', exact=True)).to_be_visible()
+
     async def test_chrome_japanese_ime_commits_once(self):
         item = await self.tool('container_create', name='Japanese IME fixture', kind='browser')
         ident = item['id']
@@ -1096,6 +1290,8 @@ services:
             """})
         view = page.locator('#browser-view')
         frame = page.locator('#page-frame')
+        # Keep the draggable launcher clear of the bottom-right test button on narrow screens.
+        await page.locator('#hermes-launcher').drag_to(frame, target_position={'x': 80, 'y': 80})
         for width, height in ((1600, 1050), (450, 700)):
             await page.set_viewport_size({'width': width, 'height': height})
             dimensions = await view.evaluate('view => [view.clientWidth, view.clientHeight]')

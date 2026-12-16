@@ -1,3 +1,4 @@
+import {config} from './vm_config.js';
 import {openApkInstaller} from './apk_install.js';
 import {openAgentGuide as loadAgentGuide} from './agent_guide.js';
 import {startupLogs} from './startup_logs.js';
@@ -52,7 +53,7 @@ export async function refresh({paint = true} = {}) {
     if (paint && !busy) {
       render();
       const target = document.getElementById(location.hash.slice(1));
-      if (target) {
+      if (target && !document.activeElement.closest('#hermes-widget')) {
         target.scrollIntoView({block: 'center'});
         target.focus({preventScroll: true});
       }
@@ -127,10 +128,6 @@ function offerRecovery(vm) {
 
 function empty(text) {
   return element('p', text, 'empty');
-}
-
-export function config(vm) {
-  return `${vm.vcpus} vCPU · ${vm.ram_mib.toLocaleString()} MiB · ${vm.disk_gib} GiB`;
 }
 
 const stopped = new Set(['stopped', 'created', 'exited', 'dead']);
@@ -717,4 +714,5 @@ $('editor-form').onsubmit = async event => {
   }
 };
 for (const id of ['new-vm', 'new-template', 'new-topology', 'new-endpoint']) $(id).disabled = true;
+window.addEventListener('hermes:refresh', () => refresh());
 refresh();

@@ -69,3 +69,42 @@ class HermesTraining(unittest.IsolatedAsyncioTestCase):
                                                   'expected_revision': status['revision']})
             self.assertTrue(result.isError)
         self.assertEqual(training.active_skill(self.root), status['skill'])
+
+    async def test_shared_skill_tracks_only_committed_revisions_and_never_exposes_history(self):
+        before = await self.call('hermes_inspect')
+        directory = training.webapp_skill(self.root)
+        skill = directory / 'SKILL.md'
+        self.assertEqual(skill.read_text(), before['skill'])
+        lesson = 'Check the selected Android device logs.'
+        training.preview(self.root, lesson)
+        self.assertEqual(skill.read_text(), before['skill'])
+        added = await self.call('hermes_train', guidance=lesson, expected_revision=before['revision'])
+        self.assertIn(lesson, skill.read_text())
+        await self.call('hermes_rollback', expected_revision=added['revision'])
+        self.assertEqual(skill.read_text(), before['skill'])
+        self.assertEqual(list(directory.iterdir()), [skill])
+        self.assertEqual(skill.stat().st_mode & 0o077, 0)
+
+    async def test_one_exiting_webapp_does_not_block_other_profiles_or_lose_a_saved_revision(self):
+        (self.root / 'webapp').mkdir()
+        directory = training.webapp_skill(self.root)
+        before = await self.call('hermes_inspect')
+        refreshed = []
+
+        async def docker(command, action, *args):
+            if action == 'ps':
+                self.assertIn('label=' + training.webapp_label(self.root), args)
+                return 'aaaaaaaaaaaa\nbbbbbbbbbbbb'
+            if args[0] == 'aaaaaaaaaaaa':
+                raise RuntimeError('container exited')
+            refreshed.append(args[0])
+            return ''
+
+        with patch.object(service, 'host', docker):
+            added = await self.call('hermes_train', guidance='New step.', expected_revision=before['revision'])
+        self.assertTrue(added['refresh_pending'])
+        self.assertEqual(refreshed, ['bbbbbbbbbbbb'])
+        after = await self.call('hermes_inspect')
+        self.assertEqual(after['revision'], added['revision'])
+        self.assertEqual(after['guidance'], 'New step.')
+        self.assertEqual((directory / 'SKILL.md').read_text(), after['skill'])

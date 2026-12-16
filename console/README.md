@@ -18,6 +18,7 @@ Web の `/vms/` と MCP は同じインベントリを使用します。次の�
 | MCP ツール | 用途 |
 | --- | --- |
 | `vm_inventory` | 管理対象 VM と電源状態、テンプレート、利用可能な ISO ID、トポロジの一覧 |
+| `agentmail_*` | 受信箱の設定確認、メール一覧・本文の取得、送信、返信。[AgentMail の設定](../docs/hermes.md#agentmail-でメールを送受信する) |
 | `container_*`、`browser_*`、`linux_exec`、`vm_topology_dns_save` | Chrome・Linuxコンテナの管理、ブラウザー操作、SSHコマンド実行、DNS設定。[コンテナ操作ガイド](../docs/containers.md) |
 | `vm_iso_register` / `vm_iso_rename` / `vm_iso_delete` | ホスト上の絶対パスから ISO を登録、ID を保ったまま表示名を変更、未使用の ISO ファイルを削除 |
 | `vm_template_save` | ISO と vCPU・RAM・ディスク容量の組み合わせを追加・編集 |
@@ -37,7 +38,7 @@ ID を省略した既存の呼び出しは登録済みの旧 VM を優先しま�
 
 `server.py` はループバックで待ち受け、同一オリジンの WebSocket を受けます。最初のタブは QEMU の SPICE Unix ソケットと spice-html5 を使用します。追加タブは QEMU の読み取り専用 RFB 接続を通じて同じ画面を JPEG で受信します。どのタブでも QMP 経由で入力できます。あるタブでキーやボタンを押している間は、そのタブが入力を保持し、解放または切断で他のタブから操作できるようになります。
 
-`guest/bridge.ps1` は Windows の COM1 でテキスト操作を受けます。Windows の新規インストール時に、補助 CD の応答ファイルが最初の管理者サインインで `install.cmd` を実行します。ヘルパーはユーザープロファイルに配置され、以降もサインイン時に起動します。ホストで補助 CD を再生成するコマンドは次のとおりです。
+`guest/bridge.ps1` は Windows の COM1 でテキスト操作とファイルの保存要求を受けます。Windows の新規インストール時に、補助 CD の応答ファイルが最初の管理者サインインで `install.cmd` を実行します。ヘルパーはユーザープロファイルに配置され、以降もサインイン時に起動します。ホストで補助 CD を再生成するコマンドは次のとおりです。
 
 ```sh
 uv run --locked --project console/mcp python console/setup_media.py
@@ -85,15 +86,50 @@ codex mcp add windows-console -- ssh -T -o BatchMode=yes vm-host .local/bin/wind
 
 stdio と LAN の SSE の両方で使えます。既にインストール済みの Windows でヘルパーを更新するときは、最新版の補助 CD を接続した状態で Windows から `install.cmd` を実行します。
 
+Windows VM、Chrome、Android、Linux SSH では [Hermes と画面共有](../docs/hermes.md#コンソール画面で-hermes-と話す) から、音声や文字で指示できます。回答は表示中の画面に短い文字や図で重なります。操作は許可制で、Esc で中断できます。
+
 ### LAN から SSE で接続する
 
-VM 管理画面からの [Hermes 通話](../docs/hermes.md#vm-管理画面から通話する)も、この認証済み SSE サーバーに接続します。外部クライアントは `hermes_inspect`、`hermes_evaluate`、`hermes_train`、`hermes_rollback` で[通話用スキルの確認・評価・更新・復元](../docs/hermes.md#公開-mcp-から-hermes-のスキルを改善する)を行えます。
+管理画面と Windows、Android、Chrome、Linux の各コンソールから使える [Hermes チャット](../docs/hermes.md#hermes-とチャットする)、[通話](../docs/hermes.md#コンソールから通話する)、[公式 Web アプリ](../docs/hermes.md#hermes-web-アプリを開く)も、この認証済み SSE サーバーに接続します。外部クライアントは `hermes_inspect`、`hermes_evaluate`、`hermes_train`、`hermes_rollback` で[共通スキルの確認・評価・更新・復元](../docs/hermes.md#公開-mcp-から-hermes-のスキルを改善する)を行えます。
 
-VM 管理の「AIエージェントで操作」→「SSE 接続」に、稼働中のサーバーの URL が表示されます。「トークンを表示」からトークンを個別にコピーできます。SSE 対応の OpenCode 向け設定もコピーでき、トークンはクライアントの `WINDOWS_CONSOLE_MCP_TOKEN` 環境変数で渡します。
+VM 管理の「AIエージェントで操作」→「SSE 接続・Streamable HTTP」で稼働中のサーバーの URL を確認し、公開証明書（PEM）を取得できます。「トークンを表示」からトークンを個別にコピーできます。
 
-MCP クライアントでトランスポートに **SSE**、URL に `https://<ホストのLAN IP>:6084/sse` を指定します。SSE 接続とメッセージ送信の両方に `Authorization: Bearer <トークン>` ヘッダーを付け、ホストのサーバー証明書をクライアントで信頼します。
+| クライアント | URL | 方式 |
+| --- | --- | --- |
+| [OpenCode 2.x](https://opencode.ai/docs/mcp-servers/#remote) など | `https://<ホストのLAN IP>:6084/mcp` | Streamable HTTP |
+| 従来の SSE クライアント、Hermes | `https://<ホストのLAN IP>:6084/sse` | GET で接続して `/messages/` に POST |
 
-OpenCode 1.18.34 では、コピーした設定をクライアントのプロジェクトに追加し、サーバーの公開証明書をクライアント端末に置いたうえで、次のように接続を確認できます。
+既存の OpenCode 設定が引き続き使えるように、`/sse` でも Streamable HTTP の初期化 POST を受け付けます。どちらの方式でも全リクエストに `Authorization: Bearer <トークン>` を付け、ホストのサーバー証明書をクライアントで信頼します。
+
+**OpenCode 2.x の Mac 版**
+
+1. 「OpenCode 2.x の接続設定」を開き、既存の `mcp.servers.windows-console` の URL を確認します。コピー用の例では `protocol` を `legacy` にして初回のバージョン探索を省き、Streamable HTTP で直接初期化します。認証に環境変数を使う場合は、OpenCode サービスが `WINDOWS_CONSOLE_MCP_TOKEN` を読めるようにします。
+2. Mac の「システム設定」→「プライバシーとセキュリティ」→「ローカルネットワーク」で OpenCode を許可します。作業を保存し、⌘Q でアプリを終了します。
+3. 「Mac 用の接続コマンドをコピー」を押し、Mac のターミナルで内容を確認して実行します。稼働中の証明書の SHA-256 を照合し、`~/.config/opencode/windows-console-mcp.pem` に保存します。OpenCode の[バックグラウンドサービス](https://opencode.ai/docs/network/#certificates)に `NODE_EXTRA_CA_CERTS` を設定し、`NO_PROXY` に接続先の IP を追加して起動します。別の CA ファイルを利用中なら、既存の設定を保ったまま停止します。公開証明書をダウンロードして既存の CA バンドルに追加してください。
+4. アプリを開き直して同じプロジェクトの `windows-console` を確認します。`EHOSTUNREACH` は接続経路、`self signed certificate` は信頼する証明書、HTTP 401 は認証ヘッダーを確認します。設定やトークンの全文をサポートに送らないでください。
+
+**ターミナルから届いても OpenCode が EHOSTUNREACH になる場合**
+
+macOS では[ローカルネットワークへのアクセスが起動元によって異なる](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)場合があります。[OpenCode のバックグラウンドサービスで同様の報告](https://github.com/anomalyco/opencode/issues/58080)があります。
+
+1. 作業を保存して OpenCode を ⌘Q で終了します。「ターミナルでの起動コマンドをコピー」を押し、macOS 標準の「ターミナル」で実行します。
+2. まず公開証明書の指紋を照合します。次にトークンを送らずに `/mcp` に POST します。HTTP 401 が返れば、ターミナルから TLS 検証を通過して認証処理まで到達しています。この時点でトークンの有効性は未確認です。
+3. コマンドは OpenCode の既存サービスを止め、同じサービスを `serve --service --hostname 127.0.0.1` で起動します。ターミナルを開いたまま OpenCode を起動し、同じプロジェクトで `windows-console` が接続済みか確認します。ターミナル起動でのみ接続できる場合は、起動元、プロキシ、証明書の設定差が調査対象です。
+4. 利用後はアプリを終了し、ターミナルで実行中なら Control+C を押します。次回は通常どおりアプリから起動できます。
+
+**SSH ポート転送で接続する場合**
+
+サーバー証明書の SAN にホストの LAN IP と `127.0.0.1` を両方とも IP アドレスとして含めます。証明書を再発行した場合は、管理画面から最新の公開証明書を取得し、Mac で信頼する証明書を更新してください。
+
+次の例では Mac のループバックだけに転送ポートを開きます。SSH の接続先と転送先には、MCP が待ち受けるホストの LAN IP を指定してください。
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:16084:192.168.1.10:6084 user@192.168.1.10
+```
+
+転送中は OpenCode の `mcp.servers.windows-console.url` に `https://127.0.0.1:16084/mcp` を指定します。SSE は `https://127.0.0.1:16084/sse` です。既存の Bearer トークンを使います。転送用に許可する Host は `127.0.0.1:16084` に限定しています。
+
+OpenCode 1.18.34 では、対応するプロジェクト設定を用意し、サーバーの公開証明書をクライアント端末に置いたうえで、次のように接続を確認できます。
 
 ```sh
 read -rs WINDOWS_CONSOLE_MCP_TOKEN
@@ -131,9 +167,19 @@ console/mcp/start.sh --sse --bind 192.168.1.10/24 \
 
 Androidの場合は `vm_inventory` で得た `endpoint_id` を指定します。Chromeの場合は `endpoint_id` と `browser_tabs` で得た `tab_id` を指定します。`console_demo_show` と `console_demo_clear` に同じIDを渡します。Chromeの吹き出しは指定したタブに表示されます。吹き出しの座標は全端末で `0..32767` です。`android_input` と `android_swipe` はAndroidのスクリーンショット座標、`browser_input` はChromeのビューポート座標を使います。
 
+## Web コンソールから Windows にファイルを送る
+
+Windows にサインインし、コンソールの画面にファイルをドロップするか、上部の「ファイルを送信」から選びます。複数ファイルは順番に送信されます。フォルダーは ZIP などにまとめてください。転送パネルには Windows の保存完了後に実際のパスが表示されます。同名のファイルがあると `資料 (1).pdf` のように連番が付きます。
+
+保存先はサインイン中のユーザーの「ダウンロード」です。ヘルパーは VM 専用の転送 URL からファイルを取得し、バイト数を確認してダウンロード元のゾーン情報を付けます。ファイルは自動実行しません。Web 転送のホスト側一時データは処理終了時に削除します。Windows への保存には最長 28 分かかる設定で、その間もマウスとキー操作はできます。COM1 を使うテキスト操作とクリップボードは保存完了後に使えます。
+
+古い VM では、最新版の補助 CD `CONSOLE_TOOLS` を開いて `install.cmd` を実行してください。通常の VM 起動時に補助 CD が更新されます。
+
 ## MCP でファイルを転送する
 
-**クライアント → Windows** は、`file_begin_download(filename, size)` で転送 ID を取得し、`file_write_chunk(transfer_id, offset, data_base64)` でファイルを順番に送ります。`file_publish(transfer_id)` が返す `url` を Windows のブラウザで開くと、元のファイル名でダウンロードできます。公開後は HTTP Range でのダウンロード再開にも対応します。
+以下の各操作には同じ `vm_id` を指定します。公開 MCP と stdio は同じツールを提供します。
+
+**クライアント → Windows** は、`file_begin_download(filename, size)` で転送 ID を取得し、`file_write_chunk(transfer_id, offset, data_base64)` でファイルを順番に送ります。`file_publish(transfer_id)` の後に `file_deliver(transfer_id)` を呼ぶと、Web 転送と同じ方法で保存し、`name`、`size`、実際の保存先 `path` を返します。再度呼ぶと別のコピーが作られます。手動で受け取る場合は `file_publish` の `url` を Windows のブラウザで開けます。公開後は HTTP Range でのダウンロード再開にも対応します。
 
 **Windows → クライアント** は、`file_request_upload()` が返す `url` を Windows のブラウザで開きます。ファイルを選んで「アップロード」を押し、`file_status(transfer_id)` が `ready: true` になったら、`file_read_chunk(transfer_id, offset, length)` の `data_base64` を順番にデコードして保存します。次の位置は `next_offset`、末尾は `eof` で判定できます。送信が途中で切れた場合、同じフォームでファイルを再選択できます。完了後の URL は上書きを受け付けません。
 
@@ -144,17 +190,20 @@ Androidの場合は `vm_inventory` で得た `endpoint_id` を指定します。
 付属の `console/mcp/files.py` はファイルを分割して stdio MCP で転送します。バイナリをチャットに貼り付ける必要はありません。以下はプロジェクトのコピーと `uv` がある Mac での例です。Ubuntu ホストで実行する場合は `--ssh vm-host` を省きます。
 
 ```sh
+uv run --project console/mcp python console/mcp/files.py --ssh vm-host --vm-id VM_ID send --deliver ./資料.zip
 uv run --project console/mcp python console/mcp/files.py --ssh vm-host send ./資料.zip
 uv run --project console/mcp python console/mcp/files.py --ssh vm-host request-upload
 uv run --project console/mcp python console/mcp/files.py --ssh vm-host receive TRANSFER_ID ./受信.zip
 uv run --project console/mcp python console/mcp/files.py --ssh vm-host discard TRANSFER_ID
 ```
 
+`send --deliver` は Windows の保存確認後に転送 ID を破棄して保存先を返します。途中で失敗した場合は標準エラー出力に表示された転送 ID で状態を確認できます。
+
 `send` と `request-upload` は転送 ID と Windows 用 URL を JSON で返します。URL は転送ごとにランダムに発行され、パスワード入力は不要です。QEMU は返されたゲスト専用アドレスの HTTP 接続を、その VM の転送専用 Unix ソケットへ中継します。通常は `10.77.0.4:80` を使い、トポロジーと重複する場合は別のアドレスを返します。VM は起動時に Intel 82574L（e1000e）を接続します。Windows 11 25H2 には対応ドライバーが含まれます。発行結果の `guest_network` は、接続済みなら `attached`、停止中は `on_next_start` です。更新前から稼働している VM で `requires_cold_start` と表示された場合は、Windows を正常終了して VM を起動すると、同じ URL が使えます。MCP の SSH 接続と Web コンソールの転送設定は引き継がれます。旧 VM を削除した後も、それ以前の転送 ID を使ったホスト側の状態取得・読み出しは ID を省略して呼び出せます。
 
 ## MCP の画面ストリームと連続操作
 
-stdio または SSE の同じ MCP 接続で `console_stream_open(max_fps=12, max_width=1280)` を呼ぶと、`stream_id`、画面リソースの `frame_uri`、元と配信時の解像度、最初のフレーム番号を取得できます。映像にはホスト内の QEMU ディスプレイの共有・読み取り専用 RFB 接続を使い、矩形の差分をメモリ上で合成して JPEG にします。入力は従来のコンソールと同じ QMP 経路を使います。SSH 転送ポートの追加は不要です。
+stdio、SSE、Streamable HTTP のいずれでも、同じ MCP セッションで `console_stream_open(max_fps=12, max_width=1280)` を呼ぶと、`stream_id`、画面リソースの `frame_uri`、元と配信時の解像度、最初のフレーム番号を取得できます。映像にはホスト内の QEMU ディスプレイの共有・読み取り専用 RFB 接続を使い、矩形の差分をメモリ上で合成して JPEG にします。入力は従来のコンソールと同じ QMP 経路を使います。SSH 転送ポートの追加は不要です。
 
 AndroidとChromeは `console_stream_open` に吹き出しと同じ `endpoint_id` と、Chromeの場合は `tab_id` を渡します。`views="demo"` または `views="both"` で合成映像を配信します。ストリームを取得しながら、Androidには `android_input` と `android_swipe`、Chromeには `browser_input` を使って入力できます。
 
@@ -165,7 +214,15 @@ AndroidとChromeは `console_stream_open` に吹き出しと同じ `endpoint_id`
 - ツールのみを使うクライアントは `console_stream_next(stream_id, after=0)` で初回の JPEG を取得します。以降は最後に受け取った `frame_sequence` を `after` に渡すと更新まで待機し、`timeout_ms` の間に変更がなければメタデータだけが返ります。標準設定の最大更新レートは 12 fps、指定範囲は 1〜30 fps です。表示更新、画像サイズ、SSH 回線、クライアントの処理速度によって実レートは変わります。
 - 入力は `console_stream_input(stream_id, sequence, events)` にまとめて送ります。`sequence` は 1 から始め、応答ごとに 1 増やします。同じ番号と同じ内容の直前のバッチを再送した場合は直前の ACK を返します。`accepted` は QEMU が処理したイベント数、`held` は押下中のキーとボタンの数です。`error` があれば部分適用の件数を確認します。
 - 座標は横・縦それぞれ 0〜32767 の絶対座標で、イベントは `move`、`button`、`key`、`wheel` に対応します。キーやボタンを押したまま次のバッチで移動・解放できます。保持中に入力が20秒途切れた場合や切断時には、サーバーが押下を解放します。
-- 終了時は `console_stream_close(stream_id)` を呼びます。各 stdio クライアントが持てるストリームは1本です。従来の `console_screen` も原寸 PNG の単発取得に使えます。
+- 終了時は `console_stream_close(stream_id)` を呼びます。従来の `console_screen` も原寸 PNG の単発取得に使えます。
+
+### 並行取得と ID の復旧
+
+1 セッションで異なる VM、Android 端末、Chrome タブを合計 4 本まで同時に開けます。開始中の配信も 1 本に数えます。同じ対象を同じ `views`、`max_fps`、`max_width` で開き直すと、既存の `stream_id` と現在の `next_input_sequence` が返ります。設定を変更する場合は、先に該当する配信を閉じてください。
+
+- 片方の開始に失敗しても、成功した配信は残ります。`Promise.all` などで戻り値を失った場合は、同じ MCP セッションで `console_stream_list()` を実行します。`streams` の `vm_id` または `endpoint_id` と `tab_id` で対象を照合し、`status` が `ready` になった配信の `stream_id` を取得します。端末やタブの ID は終了操作には使えません。
+- `console_stream_close_all()` は自分のセッションの配信を開始中のものも含めて終了し、件数 `closed` と `stream_ids` を返します。別セッションの配信は一覧にも表示されません。
+- 画面取得の異常終了、MCP セッション終了、または 5 分間の未使用で自動解放します。再度の同一条件での開始、フレームの取得、購読操作、入力で使用期限を更新します。画面の変化や一覧の確認だけでは延長されません。変化の少ない画面を長時間購読する場合は 5 分以内に再度リソースを読み取ってください。キーやボタンの保持には別途 20 秒の制限があります。
 
 画面中央をクリックする1バッチの例です。
 

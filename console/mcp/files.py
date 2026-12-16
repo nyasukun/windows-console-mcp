@@ -48,6 +48,9 @@ async def run(args):
                 print('transfer_id=' + token, file=sys.stderr)
                 await write_chunks(call, file, result)
             result = await call('file_publish', transfer_id=token)
+            if args.deliver:
+                result = await call('file_deliver', transfer_id=token)
+                await call('file_discard', transfer_id=token)
         elif args.action == 'install-apk':
             target = {'endpoint_id': args.endpoint_id}
             with args.path.open('rb') as file:
@@ -108,7 +111,10 @@ def main():
     parser.add_argument('--remote-command', default='.local/bin/windows-console-mcp',
                         help='Path to the MCP launcher on the SSH host')
     commands = parser.add_subparsers(dest='action', required=True)
-    commands.add_parser('send').add_argument('path', type=Path)
+    send = commands.add_parser('send')
+    send.add_argument('path', type=Path)
+    send.add_argument('--deliver', action='store_true',
+                      help='Save to Windows Downloads and discard the staging slot after confirmation')
     apk = commands.add_parser('install-apk', help='Install one APK on a running Android endpoint')
     apk.add_argument('endpoint_id')
     apk.add_argument('path', type=Path)

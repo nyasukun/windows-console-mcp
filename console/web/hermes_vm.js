@@ -1,18 +1,25 @@
-import {config, refresh} from './manager.js';
+import {config} from './vm_config.js';
+import {widget} from './hermes_ui.js';
 
-const form = document.getElementById('hermes-vm-draft');
+const form = widget.querySelector('#hermes-vm-draft');
 const fields = form.querySelector('fieldset');
 const name = document.getElementById('hermes-vm-name');
 const template = document.getElementById('hermes-vm-template');
+const resources = document.getElementById('hermes-vm-resources');
 const username = document.getElementById('hermes-vm-username');
 const error = document.getElementById('hermes-vm-error');
 const create = document.getElementById('hermes-vm-create');
 const dismiss = document.getElementById('hermes-vm-dismiss');
 let current;
 
+// Keep the review fields out of the management editor's DOM until requested.
+form.remove();
+
 export function clearVmDraft() {
+  const previous = current;
   current = undefined;
   form.hidden = true;
+  form.remove();
   form.reset();
   template.replaceChildren();
   error.textContent = '';
@@ -20,27 +27,55 @@ export function clearVmDraft() {
   fields.disabled = false;
   create.disabled = false;
   create.textContent = 'VM を作成';
+  previous?.session.onReviewChange?.();
 }
 
-export function showVmDraft(draft, onDecision) {
+// Only the console can confirm a Webapp proposal on the review socket.
+export function reviewVmEvent(session, event, slot) {
+  const confirmation = session.confirmation;
+  if (confirmation && confirmation.draftId === event.draft_id) {
+    if (event.type === 'decision_error') {
+      confirmation.reject(Object.assign(Error(event.message), {status: event.status}));
+    } else if (event.vm) {
+      confirmation.resolve(event.vm);
+    }
+    session.confirmation = undefined;
+  }
+  const draft = event.draft;
+  if (!draft) return;
   clearVmDraft();
-  current = {templates: draft.templates, onDecision};
+  slot.append(form);
+  current = {templates: draft.templates, session, draftId: event.draft_id};
   name.value = draft.name;
   username.value = draft.username || '';
   document.getElementById('hermes-vm-network').textContent = draft.network_label;
-  for (const item of draft.templates) {
-    template.add(new Option(`${item.name}（${config(item)}）`, item.id));
-  }
+  for (const item of draft.templates) template.add(new Option(item.name, item.id));
   template.value = draft.template_id;
+  template.onchange();
   form.hidden = false;
-  form.scrollIntoView({block: 'nearest'});
+  session.onReviewChange?.();
+}
+
+template.onchange = () => {
+  const selected = current.templates[template.selectedIndex];
+  resources.textContent = selected ? config(selected) : 'テンプレートを選択してください。';
+};
+
+function decide({session, draftId}, decision) {
+  if (session.closing || session.socket.readyState !== WebSocket.OPEN) return;
+  session.socket.send(JSON.stringify({type: 'decision', draft_id: draftId, ...decision}));
+  if (decision.status === 'create') {
+    return new Promise((resolve, reject) => {
+      session.confirmation = {draftId, resolve, reject};
+      session.onReviewChange?.();
+    });
+  }
 }
 
 dismiss.onclick = () => {
   if (!current || fields.disabled) return;
-  const {onDecision, uncertain} = current;
+  decide(current, {status: current.uncertain ? 'unknown' : 'dismissed'});
   clearVmDraft();
-  onDecision({status: uncertain ? 'unknown' : 'dismissed'});
 };
 
 // Editing the proposal must not implicitly activate the create button.
@@ -69,7 +104,7 @@ form.onsubmit = async event => {
   create.textContent = '作成中…';
   error.hidden = true;
   try {
-    const vm = await proposal.onDecision(data);
+    const vm = await decide(proposal, data);
     if (!vm?.id) throw Error('作成結果を確認できません。VM 一覧を確認してください。');
   } catch (reason) {
     if (proposal !== current) return;
@@ -82,12 +117,13 @@ form.onsubmit = async event => {
       proposal.uncertain = true;
       create.disabled = true;
       error.textContent = '作成結果を確認できません。重複を防ぐため、VM 一覧を確認してください。';
-      void refresh();
+      window.dispatchEvent(new Event('hermes:refresh'));
     }
     error.hidden = false;
+    proposal.session.onReviewChange?.();
     return;
   }
-  void refresh();
+  window.dispatchEvent(new Event('hermes:refresh'));
   if (proposal !== current) return;
   clearVmDraft();
 };

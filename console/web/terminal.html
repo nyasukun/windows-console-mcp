@@ -13,8 +13,10 @@
   <link rel="stylesheet" href="/ui/agent_guide.css">
   <link rel="stylesheet" href="/ui/session_controls.css">
   <script type="module" src="/ui/session_controls.js"></script>
+  <link rel="stylesheet" href="/ui/hermes.css">
+  <script type="module" src="/ui/hermes_chat.js"></script>
 </head>
-<body>
+<body data-endpoint-kind="linux">
   <header class="session-header"><strong data-session-name>Linux SSH</strong><span id="status" role="status">接続中</span><div data-session-controls role="group" aria-label="共通のコンソール操作"></div></header>
   <div id="terminal-tabs" class="tabs-bar" hidden>
     <div id="tabs" role="tablist" aria-label="tmux セッション"></div>

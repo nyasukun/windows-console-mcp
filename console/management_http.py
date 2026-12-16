@@ -1,10 +1,10 @@
-"""Loopback JSON endpoints for the VM management page."""
+"""Loopback endpoints for the VM management page."""
 import asyncio
 import subprocess
 
 from aiohttp import web
 
-from sse_connection import sse_connection
+from sse_connection import sse_certificate, sse_connection
 from vm_manager import Conflict
 
 
@@ -21,6 +21,18 @@ def install(app, manager):
         except ValueError as exc:
             data, status = {'error': str(exc)}, 409
         return web.json_response(data, status=status, headers={'Cache-Control': 'no-store'})
+
+    async def download_certificate(request):
+        certificate = await asyncio.to_thread(sse_certificate)
+        if certificate is None:
+            return web.json_response({'error': '公開中の MCP SSE 証明書を取得できません'}, status=404,
+                                     headers={'Cache-Control': 'no-store'})
+        pem, fingerprint = certificate
+        return web.Response(body=pem, content_type='application/x-pem-file', headers={
+            'Content-Disposition': 'attachment; filename="windows-console-mcp.pem"',
+            'X-Certificate-SHA256': fingerprint,
+            'Cache-Control': 'no-store',
+        })
 
     async def upload_iso(request):
         if request.content_type != 'application/octet-stream':
@@ -93,6 +105,7 @@ def install(app, manager):
     app.router.add_get('/api/management', overview)
     app.router.add_get('/api/mcp/sse', sse_details)
     app.router.add_post('/api/mcp/sse/token', sse_details)
+    app.router.add_get('/api/mcp/sse/certificate', download_certificate)
     app.router.add_post('/api/images/{image_id}/upload', upload_iso)
     for method, path in operations:
         app.router.add_route(method, path, mutate)

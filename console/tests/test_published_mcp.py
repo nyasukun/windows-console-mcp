@@ -127,6 +127,19 @@ class PublishedMcp(unittest.IsolatedAsyncioTestCase):
                 self.fail('accepted a changed certificate file')
         self.assertEqual(self.calls, [])
 
+    async def test_no_download_for_missing_invalid_or_inactive_certificate(self):
+        url = 'https://127.0.0.1:6084/sse'
+        cert, key = make_certificate(self.root)
+        for path in (None, key):
+            with (self.subTest(path=path),
+                  sse_connection.publish_sse_connection(url, self.token_file, self.token, cert_file=path)):
+                self.assertIsNone(sse_connection.sse_certificate())
+        with sse_connection.publish_sse_connection(url, self.token_file, self.token, cert_file=cert):
+            with patch.object(os, 'kill', side_effect=ProcessLookupError):
+                self.assertIsNone(sse_connection.sse_certificate())
+            cert.unlink()
+            self.assertIsNone(sse_connection.sse_certificate())
+
     async def test_preserves_caller_exception(self):
         await self.start_service()
         reason = ValueError('caller error')

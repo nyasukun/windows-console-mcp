@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import json
+import ssl
 import sys
 import tempfile
 import unittest
@@ -9,8 +11,10 @@ from unittest.mock import patch
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[1] / 'mcp')]
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT), str(ROOT / 'console'), str(ROOT / 'console/mcp')]
 import service
+from console.tests.test_published_mcp import make_certificate
 from sse_connection import publish_sse_connection
 from management_http import install
 from qmp import SocketReplaced
@@ -144,6 +148,39 @@ class ManagedVMTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await response.json())['token'], token.decode())
             path.write_text('a different token')
             self.assertEqual((await self.client.post('/api/mcp/sse/token', headers=self.origin)).status, 409)
+
+    async def test_sse_certificate_download_only_returns_verified_leaf(self):
+        self.enterContext(patch('sse_connection.SERVICE_STATE', self.media / 'service'))
+        url = '/api/mcp/sse/certificate'
+        token = b'temporary-token-for-certificate-test'
+        token_file = self.media / 'test-token'
+        token_file.write_bytes(token)
+        cert_file, key_file = make_certificate(self.media)
+        leaf = cert_file.read_bytes()
+        make_certificate(self.media)
+        cert_file.write_bytes(leaf + cert_file.read_bytes() + key_file.read_bytes())
+        with publish_sse_connection('https://127.0.0.1:6084/sse', token_file, token, cert_file=cert_file):
+            self.assertEqual((await self.client.get(url, headers={'Host': 'elsewhere.invalid'})).status, 403)
+            response = await self.client.get(url)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.read(), leaf)
+            self.assertEqual(response.content_type, 'application/x-pem-file')
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertEqual(response.headers['Content-Disposition'], 'attachment; filename="windows-console-mcp.pem"')
+            fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(leaf.decode())).hexdigest()
+            self.assertEqual(response.headers['X-Certificate-SHA256'], fingerprint)
+            self.assertNotIn(str(self.media), str(response.headers))
+            self.assertNotIn(token.decode(), str(response.headers))
+
+            cert_file.write_bytes(leaf)
+            response = await self.client.get(url)
+            self.assertEqual(response.status, 404)
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertNotIn('X-Certificate-SHA256', response.headers)
+            body = await response.text()
+            for private in (str(self.media), token.decode(), 'BEGIN CERTIFICATE', 'PRIVATE KEY'):
+                self.assertNotIn(private, body)
+        self.assertEqual((await self.client.get(url)).status, 404)
 
     async def test_running_vm_blocks_topology_changes_and_deletion(self):
         template = await service.vm_template_save(**self.template)

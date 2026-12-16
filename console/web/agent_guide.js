@@ -1,5 +1,52 @@
 let initialization;
 
+function macConnection(url, fingerprint, foreground = false) {
+  const endpoint = new URL(url);
+  if (endpoint.protocol !== 'https:' || !/^\d{1,3}(\.\d{1,3}){3}$/.test(endpoint.hostname) ||
+      !/^[a-f0-9]{64}$/.test(fingerprint)) throw Error('Invalid certificate metadata');
+  // Only a numeric address and the public leaf fingerprint enter the shell.
+  const address = endpoint.hostname + ':' + (endpoint.port || '443');
+  const launch = foreground ? `code=$(curl -sS --noproxy '*' --max-time 10 --cacert "$tmp" -X POST -o /dev/null -w '%{http_code}' https://${address}/mcp)
+if [ "$code" != 401 ]; then echo "想定外の HTTP $code です。接続先を確認してください。"; exit 1; fi
+echo "ターミナルから TLS 接続成功。トークンなしのため HTTP 401 です。"
+"$cli" service stop
+export NODE_EXTRA_CA_CERTS="$tmp" NO_PROXY="$direct" no_proxy="$direct"
+echo "このウィンドウを開いたまま、数秒待って OpenCode アプリを開いてください。"
+"$cli" serve --service --hostname 127.0.0.1` : `mv "$tmp" "$cert"
+"$cli" service set env NO_PROXY "$direct"
+"$cli" service set env NODE_EXTRA_CA_CERTS "$cert"
+"$cli" service start`;
+  return `(
+set -e
+umask 077
+cli="/Applications/OpenCode.app/Contents/Resources/opencode-cli"
+if [ ! -x "$cli" ]; then cli=$(command -v opencode); fi
+dir="$HOME/.config/opencode"
+mkdir -p "$dir"
+cert="$dir/windows-console-mcp.pem"
+old=$("$cli" service get env NODE_EXTRA_CA_CERTS)
+if [ -z "$old" ]; then old="$NODE_EXTRA_CA_CERTS"; fi
+if [ -n "$old" ] && [ "$old" != "$cert" ]; then
+  echo "設定済みの証明書ファイルを保持します。公開証明書を既存の CA バンドルに追加してください。"
+  exit 1
+fi
+tmp=$(mktemp "$dir/windows-console.XXXXXXXX")
+trap 'rm -f "$tmp"' EXIT
+openssl s_client -connect ${address} </dev/null 2>/dev/null | openssl x509 -out "$tmp"
+digest=$(openssl x509 -in "$tmp" -outform DER | shasum -a 256 | cut -d ' ' -f 1)
+if [ "$digest" != "${fingerprint}" ]; then echo "証明書の指紋が一致しません"; exit 1; fi
+direct=$("$cli" service get env NO_PROXY)
+if [ -z "$direct" ]; then direct="$NO_PROXY"; fi
+if [ -z "$direct" ]; then direct="$no_proxy"; fi
+case ",$direct," in
+  *,${endpoint.hostname},*) ;;
+  ,,) direct="${endpoint.hostname}" ;;
+  *) direct="$direct,${endpoint.hostname}" ;;
+esac
+${launch}
+)`;
+}
+
 async function loadGuide() {
   const response = await fetch('/ui/agent_guide.html');
   if (!response.ok) throw Error('MCP接続ガイドを読み込めません');
@@ -26,7 +73,23 @@ function bindGuide(guide) {
   const reveal = document.querySelector('#sse-reveal');
   const tokenPanel = document.querySelector('#sse-token-panel');
   const token = document.querySelector('#sse-token');
+  const mac = guide.querySelector('#sse-mac');
+  const macStatus = guide.querySelector('#sse-mac-status');
   let sseRequest;
+
+  async function loadMacCommand(url, signal) {
+    try {
+      const response = await fetch('/api/mcp/sse/certificate', {method: 'HEAD', signal, cache: 'no-store'});
+      if (!response.ok) throw Error('Certificate not available');
+      if (signal.aborted) return;
+      const fingerprint = response.headers.get('X-Certificate-SHA256');
+      guide.querySelector('#sse-mac-command').textContent = macConnection(url, fingerprint);
+      guide.querySelector('#sse-mac-foreground').textContent = macConnection(url, fingerprint, true);
+      mac.hidden = false;
+    } catch {
+      if (!signal.aborted) macStatus.textContent = '証明書を確認できないため、Mac 用のコマンドを生成できません。';
+    }
+  }
 
   async function readSSE(revealToken = false) {
     const signal = sseRequest.signal;
@@ -43,10 +106,11 @@ function bindGuide(guide) {
       } else {
         document.querySelector('#sse-url').textContent = result.url;
         document.querySelector('#sse-opencode').textContent = JSON.stringify({mcp: {servers: {
-          'windows-console': {type: 'remote', url: result.url, oauth: false,
+          'windows-console': {type: 'remote', url: new URL('/mcp', result.url).href, protocol: 'legacy', oauth: false,
             headers: {Authorization: 'Bearer {env:WINDOWS_CONSOLE_MCP_TOKEN}'}}
         }}}, null, 2);
         sseDetails.hidden = false;
+        loadMacCommand(result.url, signal);
       }
       sseStatus.textContent = '';
     } catch (error) {
@@ -130,6 +194,8 @@ function bindGuide(guide) {
     sseRequest = new AbortController();
     hideToken();
     sseDetails.hidden = true;
+    mac.hidden = true;
+    macStatus.textContent = '';
     sseStatus.textContent = '接続先を確認しています。';
     readSSE();
   }

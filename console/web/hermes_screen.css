@@ -1,0 +1,105 @@
+[data-session-controls] #hermes-screen-open {
+  background: #223a43; color: #b2f4e9; border-color: #43736f; white-space: nowrap;
+}
+[data-session-controls] #hermes-screen-open:is(:hover, [aria-expanded=true]) {
+  color: #0a2926; background: #a4dfce;
+}
+.session-bar nav:has(#hermes-screen-open) { flex-wrap: wrap; max-width: 100% }
+#hermes-screen {
+  position: fixed;
+  z-index: 32;
+  left: 50%;
+  translate: -50% 0;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  width: min(590px, 100vw - 24px);
+  max-height: 85dvh;
+  overflow-y: auto;
+  padding: 10px 14px 14px;
+  color: #eef4fc;
+  background: #121c2af7;
+  border: 1px solid #476373;
+  box-shadow: 0 10px 35px #02071966, 0 1px 5px #02071955;
+  border-radius: 20px;
+  font: 14px/1.55 system-ui, sans-serif;
+  color-scheme: dark;
+}
+#hermes-screen[hidden], #hermes-annotations[hidden] { display: none }
+#hermes-screen.at-top { top: max(12px, env(safe-area-inset-top)); bottom: auto }
+#hermes-screen :is(.screen-tools, form, label, button) {
+  display: flex; align-items: center; gap: 6px; margin: 0;
+}
+#hermes-screen button {
+  flex: none; justify-content: center; border-radius: 10px; padding: 0 10px;
+  height: 38px; font: inherit; color: #edf4ff; background: #293950;
+  cursor: pointer; border: 1px solid #354760; white-space: nowrap;
+}
+#hermes-screen button:enabled:hover { filter: brightness(1.3) }
+#hermes-screen button:disabled { opacity: .5; cursor: default }
+#hermes-screen :focus-visible { outline: 2px solid #b4eee9; outline-offset: 1px }
+#hermes-screen .screen-tools button {
+  height: 30px; width: 30px; padding: 0; font-size: 19px; background: #1c2a3d; border: none;
+}
+#hermes-screen strong { color: #a4dfce; font-size: 15px }
+#hermes-screen label { font-size: 13px; cursor: pointer; white-space: nowrap; margin-right: 6px }
+#hermes-screen label:has(input:checked) { color: #ffd99f }
+#hermes-screen-control { accent-color: #ffcb86; width: 16px; height: 16px; margin: 0 }
+#hermes-screen-device {
+  font-size: 12px; color: #b5c3d5; margin-right: auto;
+  white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
+}
+#hermes-screen form { margin-top: 8px }
+#hermes-screen-query {
+  flex: 1; min-width: 0; height: 38px; font: inherit; color: #f8fafc;
+  background: #0b121f; border: 1px solid #39495f; border-radius: 10px; padding: 0 12px;
+}
+#hermes-screen svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+#hermes-screen #hermes-screen-send, #hermes-screen #hermes-screen-mic[aria-pressed=true] {
+  background: #a4dfce; color: #102b28; border-color: transparent;
+}
+#hermes-screen #hermes-screen-stop { color: #ffc6c8; background: #492c39; border-color: #683443 }
+#hermes-screen :is(#hermes-screen-answer, #hermes-screen-spoken, #hermes-screen-state):not(:empty) {
+  margin-block: 6px; max-height: 9em; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap;
+}
+#hermes-screen :is(#hermes-screen-spoken, #hermes-screen-state):not(:empty) {
+  color: #b8c8de; font-size: 13px; max-height: 3em;
+}
+@media (max-width: 520px) {
+  #hermes-screen { width: calc(100vw - 12px); padding: 7px 8px 10px }
+  #hermes-screen button { padding-inline: 7px; font-size: 13px }
+  #hermes-screen-mic svg { display: none }
+  #hermes-screen-query { font-size: 16px }
+  #hermes-screen-device { max-width: 20vw }
+}
+#hermes-annotations {
+  position: fixed; z-index: 20; pointer-events: none; user-select: none; overflow: hidden;
+  font: 600 14px/1.5 system-ui, sans-serif;
+}
+#hermes-annotations svg {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  stroke: #55f2d2; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round;
+  filter: drop-shadow(0 0 2px #082b2c);
+}
+#hermes-annotations .screen-pointer {
+  position: absolute; translate: -50% -50%; width: 24px; height: 24px;
+  border: 3px solid #67f6d6; border-radius: 50%;
+  box-shadow: 0 0 0 1px #0f3a36, 0 0 0 6px #51f1d438; background: #51f1d42b;
+}
+#hermes-annotations .screen-pointer::after {
+  content: ''; position: absolute; left: 50%; top: 50%; width: 15px; height: 20px;
+  background: #0a3b38; clip-path: polygon(0 0,100% 55%,61% 65%,83% 93%,64% 100%,44% 71%,12% 93%);
+}
+#hermes-annotations :is(.screen-label, .screen-answer) {
+  position: absolute; box-sizing: border-box; padding: 6px 11px; border-radius: 8px;
+  width: max-content; max-width: min(26em, var(--visible-width)); overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  background: #113534f7; color: #f2fffd; border: 1px solid #64dac7; box-shadow: 0 2px 10px #071a2055;
+}
+#hermes-annotations :is(.screen-label, .screen-answer) > span {
+  overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+#hermes-annotations .screen-answer > span { -webkit-line-clamp: 3 }
+#hermes-annotations .screen-answer {
+  z-index: 1; font-size: 15px;
+  padding: 8px 13px; border-radius: 12px; border-color: #83d9ce;
+  background: #101f2dfa; color: #fff; box-shadow: 0 3px 14px #071a2080;
+}

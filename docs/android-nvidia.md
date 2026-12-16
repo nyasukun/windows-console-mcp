@@ -16,6 +16,16 @@ NVIDIAドライバーと同じバージョンのNVIDIA Xorgモジュールがあ
 
 外部と通信するには「インターネット設定」で個別NATを有効にするか、外部接続が有効なトポロジーに接続します。個別NATではDockerの組み込みDNSを使います。トポロジーに所属する場合は、Dockerの `dns` 設定でセグメントのルーターを指定します。いずれもDockerが生成した `/etc/resolv.conf` からAndroid Emulatorが自動検出します。作成済みの標準Androidは停止してから起動すると、データを保持したまま更新されます。
 
+## ロック画面が反応しないとき
+
+Android が消灯しても、エミュレーターからは消灯前の画面が届くことがあります。Web コンソールは表示中のタブで Android 本体の電源状態を確認し、端末を開いたときやタブに戻ったときにスリープ中なら画面を起こします。
+
+1. 「消灯中」と表示されたら画面をタップするか、**画面を起こす** を押します。**電源** は点灯と消灯を切り替えます。
+2. ロック画面を下から上へスワイプし、PIN などを求められたら端末の画面で直接入力します。再起動後の初回認証には設定済みの PIN が必要な場合があります。
+3. MCP では `android_input` に対象の `endpoint_id` と `event={"key":"WakeUp"}` を渡し、`android_screen` で表示を確認します。画面の取得や読み取り専用ストリームだけで端末が起きることはありません。
+
+復帰には Android の [KEYCODE_WAKEUP](https://developer.android.com/reference/android/view/KeyEvent#KEYCODE_WAKEUP) を使います。点灯中に再度送っても消灯しません。認証設定や消灯時間は変更しません。
+
 ## APKをインストールする
 
 Androidを起動し、管理画面のAndroidカードか端末コンソールで「APKをインストール」を開きます。単体の `.apk` ファイル（512 MiB以下）を選び、「インストール」を押します。同じ署名の既存アプリをデータを保持して更新するときは「既存アプリを更新する」を選びます。
@@ -64,6 +74,7 @@ test -n "$device" && docker exec -i --user 1300:1301 --env HOME=/home/androidusr
 ```sh
 WINDOWS_CONTAINERS_E2E=1 WINDOWS_ANDROID_E2E=1 \
   uv run --locked --project console/mcp --with playwright python console/tests/container_e2e.py \
+  ContainerE2E.test_android_console_wakes_sleeping_guest \
   ContainerE2E.test_android_management_screen_and_input \
   ContainerE2E.test_android_japanese_ime_commits_in_guest \
   ContainerE2E.test_browser_camera_stream_sends_jpeg_and_stops -v

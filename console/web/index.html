@@ -9,7 +9,11 @@
   <link rel="stylesheet" href="/ui/agent_guide.css">
   <link rel="stylesheet" href="/ui/session_controls.css">
   <script type="module" src="/ui/session_controls.js"></script>
+  <link rel="stylesheet" href="/ui/windows_files.css">
+  <script type="module" src="/ui/windows_files.js"></script>
   <link rel="stylesheet" href="/ui/walkthrough.css">
+  <link rel="stylesheet" href="/ui/hermes.css">
+  <script type="module" src="/ui/hermes_chat.js"></script>
 </head>
 <body>
   <header class="session-bar">
@@ -21,6 +25,10 @@
         <button id="paste" title="Windows に貼り付け" aria-label="Windows に貼り付け" data-icon="paste"></button>
         <button id="copy" title="Windows の選択をコピー" aria-label="Windows の選択をコピー" data-icon="copy"></button>
       </div>
+      <button type="button" id="windows-files-open" aria-label="ファイルを送信" title="ファイルを送信（画面にドロップもできます）" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-6 6 6-6 6 6M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
+      </button>
+      <input id="windows-files-input" type="file" multiple hidden>
       <div data-session-controls role="group" aria-label="共通のコンソール操作"></div>
       <button id="menu-trigger" popovertarget="session-menu" aria-label="セッションメニュー" aria-keyshortcuts="Control+Alt+Home" title="セッションメニュー (Ctrl + Alt + Home)" data-icon="settings"></button>
     </nav>
@@ -38,6 +46,18 @@
   </section>
   <main id="stage"><div id="startup-log" class="startup-log-panel" hidden></div><div id="frame"><div id="display" inert></div><div id="surface" tabindex="-1"><textarea id="ime" rows="1" wrap="off" aria-label="Windows の画面操作・IME 入力" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></div><span id="marker" hidden></span>
   </div></main>
+  <div id="windows-files-drop" hidden>
+    <div><strong>ここにドロップして送信</strong><span data-windows-destination></span></div>
+  </div>
+  <section id="windows-files-panel" aria-label="ファイル転送" hidden>
+    <header>
+      <div><strong>ファイル転送</strong><span data-windows-destination></span></div>
+      <button type="button" id="windows-files-close" aria-label="転送結果を閉じる" title="閉じる">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <ul id="windows-files-list" aria-live="polite"></ul>
+  </section>
   <div id="notice" role="status"></div>
   <dialog id="editor" aria-labelledby="editor-title">
     <form method="dialog">

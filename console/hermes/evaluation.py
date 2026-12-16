@@ -1,12 +1,13 @@
-"""Evaluate one Hermes voice turn using tool definitions without their handlers."""
-import json
-
+"""Evaluate one Hermes turn using Webapp tool definitions without their handlers."""
 from jsonschema import Draft202012Validator
 from mcp.server.fastmcp import FastMCP
 from mcp.types import Tool
 
 import hermes_bridge
-from hermes.voice import INSTRUCTIONS, prepare_vm
+from hermes.voice import prepare_vm
+from hermes.webapp_tools import CONTEXT, vm_review, webapp_catalog
+
+SAMPLE_REVIEW_URL = 'https://console.invalid/vms/#hermes-review-' + '0' * 32
 
 
 def sample_inventory():
@@ -28,14 +29,14 @@ def sample_inventory():
 
 
 class SimulatedConsole(FastMCP):
-    """Expose the published schemas. There is no connection to a console here."""
+    """Expose the Webapp schemas. There is no connection to a console here."""
 
     def __init__(self, catalog: list[Tool], expected_tool=None, expected_arguments=None):
         super().__init__('Windows Console evaluation', stateless_http=True, json_response=True,
                          streamable_http_path='/')
-        self.catalog = {tool.name: tool for tool in catalog}
+        self.catalog = webapp_catalog(catalog)
         if expected_tool is not None and expected_tool not in self.catalog:
-            raise ValueError('期待するツール名は公開された MCP ツールから選んでください')
+            raise ValueError('期待するツール名は Web アプリの MCP ツールから選んでください')
         if expected_arguments is not None:
             if not expected_tool or not isinstance(expected_arguments, dict):
                 raise ValueError('期待するツール名と引数を指定してください')
@@ -71,11 +72,16 @@ class SimulatedConsole(FastMCP):
         if name == self.expected_tool and all(
                 k in arguments and arguments[k] == value for k, value in self.expected_arguments.items()):
             self.passed = True
+        if name == CONTEXT.name:
+            # A fixed launch target, independent of the prompt and scoring criteria.
+            device = next(item for item in sample_inventory()['endpoints'] if item['kind'] == 'android')
+            return {'current_endpoint_id': device['id'], 'current_endpoint_kind': device['kind'],
+                    'current_device_name': device['name'], 'recent_turns': []}
         if name == 'vm_inventory':
             return sample_inventory()
         if name == 'vm_create':
-            return {'status': 'awaiting_user_review', 'executed': False,
-                    'name': arguments['name'], 'username': arguments['username']}
+            return vm_review({'status': 'awaiting_user_review', 'executed': False,
+                              'name': arguments['name'], 'username': arguments['username']}, SAMPLE_REVIEW_URL)
         # FastMCP wraps tools with string and list return types in a result field.
         result = (tool.outputSchema or {}).get('properties', {}).get('result', {})
         if result.get('type') == 'string':
@@ -86,18 +92,12 @@ class SimulatedConsole(FastMCP):
 
 
 async def evaluate(catalog, prompt, skill, expected_tool=None, expected_arguments=None) -> dict:
-    """Run an isolated voice turn and optionally check for a schema-valid tool attempt."""
+    """Run the supplied prompt in Hermes with an isolated skill and simulated tools."""
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 6000:
         raise ValueError('評価する発話を 6,000 文字以内で指定してください')
     if not isinstance(skill, str) or not skill.strip():
         raise ValueError('評価する SKILL.md を指定してください')
     mcp = SimulatedConsole(catalog, expected_tool, expected_arguments)
-    turn = INSTRUCTIONS + json.dumps({
-        'recent_turns': [],
-        'pending_vm': None,
-        'previous_live_reply': '',
-        'current_caller': prompt,
-    }, ensure_ascii=False)
     provider = hermes_bridge.inference_provider()
-    answer = await hermes_bridge.run_voice(provider, turn, mcp, skill=skill)
+    answer = await hermes_bridge.run_voice(provider, prompt, mcp, skill=skill)
     return {'answer': answer, 'actions': mcp.actions, 'expected_tool': expected_tool, 'passed': mcp.passed}

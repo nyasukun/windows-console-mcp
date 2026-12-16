@@ -9,8 +9,9 @@
   <link rel="stylesheet" href="/ui/agent_guide.css">
   <link rel="stylesheet" href="/ui/topology.css">
   <script type="module" src="/ui/manager.js"></script>
-  <script type="module" src="/ui/hermes_call.js"></script>
   <link rel="stylesheet" href="/ui/apk_install.css">
+  <link rel="stylesheet" href="/ui/hermes.css">
+  <script type="module" src="/ui/hermes_chat.js"></script>
 </head>
 <body>
   <header class="bar"><strong>Windows Console</strong></header>
@@ -20,10 +21,12 @@
         <div><h1>VM 管理</h1><p>Windows VM の作成、電源操作、ネットワーク接続を管理します。</p></div>
         <div class="heading-actions">
           <button id="agent-start" type="button">AIエージェントで操作</button>
-          <button id="hermes-call" type="button">Hermes と通話</button>
+          <button id="hermes-webapp-open" disabled type="button" data-hermes-webapp title="新しいタブで開く">Hermes Web アプリ <span aria-hidden="true">↗</span></button>
+          <button id="hermes-call" disabled type="button" title="小窓で Talk to Hermes を押してください">Hermes と通話</button>
           <button id="refresh" type="button">更新</button>
         </div>
       </section>
+      <p id="hermes-webapp-open-error" class="hermes-error" role="alert" hidden></p>
       <p id="message" role="status" hidden></p>
       <p id="operation" role="status" hidden></p>
       <div id="recovery" class="recovery" hidden></div>
@@ -75,37 +78,6 @@
       <p id="form-error" role="alert" hidden></p>
       <footer><button type="button" id="cancel">キャンセル</button><button type="submit" class="primary" id="submit">保存</button></footer>
     </form>
-  </dialog>
-  <dialog id="hermes-dialog" aria-labelledby="hermes-heading">
-    <h2 id="hermes-heading">Hermes と通話</h2>
-    <p id="hermes-call-status" role="status"></p>
-    <p id="hermes-call-models" class="meta"></p>
-    <audio id="hermes-audio" aria-label="GPT Live の音声" controls hidden></audio>
-    <div id="hermes-conversation" role="log" aria-label="通話の文字起こし"></div>
-    <form id="hermes-vm-draft" aria-labelledby="hermes-vm-heading" autocomplete="off" hidden>
-      <fieldset>
-        <legend id="hermes-vm-heading">Windows VM の作成案</legend>
-        <label class="field">VM 名
-          <input id="hermes-vm-name" required maxlength="80">
-        </label>
-        <label class="field">テンプレート
-          <select id="hermes-vm-template" required></select>
-        </label>
-        <label class="field">ローカルユーザー名（任意）
-          <input id="hermes-vm-username" maxlength="20" aria-describedby="hermes-vm-note">
-        </label>
-        <p id="hermes-vm-note" class="meta">ユーザー名を指定すると、Windows の初回セットアップ時にパスワードなしのローカル管理者を作成します。自動サインインは無効です。<span id="hermes-vm-network"></span></p>
-        <p id="hermes-vm-error" role="alert" hidden></p>
-        <div class="actions">
-          <button type="button" id="hermes-vm-dismiss">見送る</button>
-          <button type="submit" id="hermes-vm-create" class="primary">VM を作成</button>
-        </div>
-      </fieldset>
-    </form>
-    <footer>
-      <button type="button" id="hermes-hangup">閉じる</button>
-      <button type="button" id="hermes-talk" class="primary">通話を開始</button>
-    </footer>
   </dialog>
   <dialog id="startup-dialog" aria-labelledby="startup-heading">
     <h2 id="startup-heading">コンテナの起動ログ</h2>

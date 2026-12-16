@@ -94,6 +94,12 @@ def provider_routes(provider, client):
                 raise ValueError
         except ValueError:
             return JSONResponse({'error': 'Use the configured model'}, status_code=400)
+        # The isolated "custom" provider cannot discover Sol's mandatory
+        # reasoning. Native voice delegations and title generation request
+        # "none" explicitly, even when the session itself uses "medium".
+        if (operation == 'chat/completions' and provider.name == 'openrouter'
+                and provider.model == 'openai/gpt-6.2-sol' and payload.get('reasoning_effort') == 'none'):
+            payload['reasoning_effort'] = 'low'
         # Forward only inference JSON to the configured vendor. Never forward a caller's
         # host, credentials, proxy headers or redirects.
         try:
@@ -122,9 +128,11 @@ def provider_routes(provider, client):
 
 
 @asynccontextmanager
-async def private_bridge(directory, provider, mcp):
+async def private_bridge(directory, provider, mcp, *, extra_routes=None):
     async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10), trust_env=False) as client:
         routes = provider_routes(provider, client)
+        if extra_routes is not None:
+            routes.extend(extra_routes(client))
         if mcp is None:
             app = Starlette(routes=routes)
         else:
@@ -208,11 +216,10 @@ async def _run(provider, prompt, timeout_seconds, *, workspace=None, mcp=None, s
     with lock, tempfile.TemporaryDirectory(prefix='wc-hermes-', dir='/tmp') as path:
         directory = Path(path)
         shutil.copyfile(ROOT / 'hermes/sandbox.py', directory / 'sandbox.py')
-        if workspace is None:
-            if skill is None:
-                from hermes.training import active_skill
-                skill = active_skill(STATE)
-            (directory / 'SKILL.md').write_text(skill, encoding='utf-8')
+        if skill is None:
+            from hermes.training import active_skill
+            skill = active_skill(STATE)
+        (directory / 'SKILL.md').write_text(skill, encoding='utf-8')
         async with private_bridge(directory, provider, mcp):
             process = await asyncio.create_subprocess_exec(*container_command(name, workspace, directory),
                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

@@ -61,13 +61,27 @@ def main():
     parser.add_argument('--gpt-live', action='store_true', help='GPT Live の通話設定を更新します')
     parser.add_argument('--live-model', choices=GPT_LIVE_MODELS)
     parser.add_argument('--update-image', action='store_true', help='設定を保持して Hermes イメージを更新します')
-    parser.add_argument('--agentmail', choices=('list', 'create'), help='組織の API キー一覧の取得、または一覧取得後に Hermes 用キーを発行します')
+    parser.add_argument('--agentmail', choices=('list', 'create', 'mail', 'sync-inboxes'),
+                        help='組織キー一覧（list）、Hermes 用キー発行（create）、受信箱設定（mail）、'
+                             '保存済みのメール用キーで既存の全受信箱を読み取り対象に設定（sync-inboxes）')
     args = parser.parse_args()
     if args.agentmail:
         if args.provider or args.model or args.gpt_live or args.live_model or args.update_image:
             parser.error('--agentmail は単独で指定してください')
         try:
-            asyncio.run(agentmail.manage(STATE, args.agentmail))
+            if args.agentmail in ('list', 'create'):
+                asyncio.run(agentmail.manage(STATE, args.agentmail))
+                return
+            from hermes import mailbox
+
+            if args.agentmail == 'mail':
+                inbox_id = input('AgentMail の受信箱のメールアドレス: ').strip()
+                key = getpass('受信箱用の API キー（入力は表示しません）: ').strip()
+                asyncio.run(mailbox.configure(STATE, inbox_id, key))
+                print('AgentMail の受信箱を設定しました。')
+            else:
+                inbox_ids = asyncio.run(mailbox.sync_inboxes(STATE))
+                print(f'AgentMail の受信箱 {len(inbox_ids)} 件を読み取り対象に設定しました。')
         except (ValueError, RuntimeError, OSError) as exc:
             parser.exit(1, f'{exc}\n')
         return

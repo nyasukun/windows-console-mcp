@@ -49,7 +49,7 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:6083/a
 ./console/hermes/setup.sh
 ```
 
-設定後は Windows Console MCP の `hermes_run` を使えます。操作する対象機器のIDは `vm_ids` または `endpoint_ids` に指定します。VM 管理画面から通話する場合は、[Hermes Agent の運用](hermes.md#vm-管理画面から通話する)に沿って GPT Live と [LAN 公開 MCP の SSE サービス](../console/README.md#lan-から-sse-で接続する)を設定します。
+設定後は Windows Console MCP の `hermes_run` を使えます。操作する対象機器のIDは `vm_ids` または `endpoint_ids` に指定します。Web コンソールから通話する場合は、[Hermes Agent の運用](hermes.md#コンソールから通話する)に沿って GPT Live と [LAN 公開 MCP の SSE サービス](../console/README.md#lan-から-sse-で接続する)を設定します。
 
 ### Chrome で開く
 

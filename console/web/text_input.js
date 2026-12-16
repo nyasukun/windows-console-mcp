@@ -22,6 +22,7 @@ export function bindTextInput(input, sendText, sendKey) {
     input.style.setProperty('--ime-width', Math.max(4, Math.min(26, Array.from(event.data).length + 1)) + 'em');
   });
   input.addEventListener('compositionend', event => {
+    if (!composing) return;
     composing = false;
     input.classList.remove('preedit');
     committedText = event.data;
@@ -33,6 +34,10 @@ export function bindTextInput(input, sendText, sendKey) {
     }, 0);
   });
   input.oninput = event => {
+    if (document.activeElement !== input) {
+      input.value = '';
+      return;
+    }
     if (composing || event.isComposing || event.inputType === 'insertCompositionText') return;
     const text = event.data ?? input.value;
     if (text && event.inputType?.startsWith('insert') && text !== committedText) sendText(text);
@@ -49,6 +54,12 @@ export function bindTextInput(input, sendText, sendKey) {
   }
   return {
     cancel,
+    suspend() {
+      composing = false;
+      input.classList.remove('preedit');
+      input.blur();
+      input.value = '';
+    },
     focus(view, event) {
       cancel();
       const bounds = view.getBoundingClientRect();

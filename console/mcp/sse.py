@@ -1,4 +1,4 @@
-"""Authenticated HTTPS SSE and Chrome debugging for a single IPv4 LAN subnet."""
+"""Authenticated MCP over HTTPS (SSE and Streamable HTTP) and browser debugging."""
 import argparse
 import re
 from hmac import compare_digest
@@ -9,7 +9,11 @@ from urllib.parse import parse_qs
 import aiohttp
 import grpc
 import uvicorn
+from mcp.server.lowlevel import Server
 from mcp.server.sse import SseServerTransport
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
 
@@ -20,11 +24,28 @@ import endpoint_media as media
 from sse_connection import SSE_NETWORKS, publish_sse_connection, sse_authority
 
 
+SSH_FORWARD_HOST = '127.0.0.1:16084'
+
+
+class ConsoleSessions(Server):
+    """Give each HTTP session its own screen stream, subscriptions and cleanup."""
+
+    async def run(self, read_stream, write_stream, initialization_options, **kwargs):
+        # create_session supplies the same initialization options as stdio and
+        # legacy SSE, including resource subscriptions for the live screen.
+        await create_session()(read_stream, write_stream)
+
+
 def application(address, port, token):
-    transport = SseServerTransport('/messages/')
-    authority = f'{address.ip}:{port}'
+    # SSH forwards the TLS stream unchanged, including the client's local Host.
+    hosts = [f'{address.ip}:{port}', SSH_FORWARD_HOST]
+    security = TransportSecuritySettings(
+        allowed_hosts=hosts, allowed_origins=[f'https://{host}' for host in hosts])
+    transport = SseServerTransport('/messages/', security_settings=security)
     lan = address.network
     authorization = b'Bearer ' + token
+    http = StreamableHTTPSessionManager(ConsoleSessions('Windows VM Console'), security_settings=security)
+    lifecycle = Starlette(lifespan=lambda _: http.run())
 
     async def proxy_cdp(scope, receive, send):
         match = re.fullmatch(r'/cdp/([0-9a-f]{12})(/devtools/browser/[a-fA-F0-9-]+)', scope['path'])
@@ -111,13 +132,15 @@ def application(address, port, token):
                 await send({'type': 'websocket.close', 'code': close_code})
 
     async def app(scope, receive, send):
+        if scope['type'] == 'lifespan':
+            return await lifecycle(scope, receive, send)
         if scope['type'] not in ('http', 'websocket'):
             return
         headers = Headers(scope=scope)
         host = headers.get('host')
         origin = headers.get('origin')
-        allowed_host = (IPv4Address(scope['client'][0]) in lan and host == authority
-                        and origin in (None, f'https://{authority}'))
+        allowed_host = (IPv4Address(scope['client'][0]) in lan and host in hosts
+                        and origin in (None, f'https://{host}'))
         allowed_token = compare_digest(headers.get('authorization', '').encode('latin-1'), authorization)
         if scope['type'] == 'websocket':
             if allowed_host and allowed_token:
@@ -131,11 +154,16 @@ def application(address, port, token):
         elif not allowed_token:
             response = PlainTextResponse('Unauthorized', status_code=401,
                                          headers={'WWW-Authenticate': 'Bearer'})
-        elif scope['path'] == '/sse' and scope['method'] == 'GET':
-            session_authority = sse_authority.set(authority)
+        elif scope['path'] in ('/mcp', '/sse'):
+            session_authority = sse_authority.set(host)
             try:
-                async with transport.connect_sse(scope, receive, send) as streams:
-                    await create_session()(*streams)
+                # Keep old URLs valid when an OpenCode update switches from
+                # GET /sse to a Streamable HTTP initialize POST on the same URL.
+                if scope['path'] == '/sse' and scope['method'] == 'GET' and 'mcp-session-id' not in headers:
+                    async with transport.connect_sse(scope, receive, send) as streams:
+                        await create_session()(*streams)
+                else:
+                    await http.handle_request(scope, receive, send)
             finally:
                 sse_authority.reset(session_authority)
             return
@@ -166,7 +194,7 @@ def main():
     with publish_sse_connection(url, args.token_file, token, cert_file=args.cert):
         uvicorn.run(application(args.bind, args.port, token), host=str(args.bind.ip), port=args.port,
                     ssl_certfile=args.cert, ssl_keyfile=args.key, proxy_headers=False,
-                    access_log=False, lifespan='off', ws='websockets-sansio',
+                    access_log=False, lifespan='on', ws='websockets-sansio',
                     ws_max_size=32 * 1024**2, timeout_graceful_shutdown=5)
 
 

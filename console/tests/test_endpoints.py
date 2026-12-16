@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import sys
@@ -21,6 +22,90 @@ import server
 
 
 class AndroidDisplay(unittest.IsolatedAsyncioTestCase):
+    async def test_flushes_latest_wake_frame_when_the_screen_stops_changing(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manager = VMManager(state=root / 'state', media=root)
+        ident = manager.create_endpoint('Android fixture', 'android')['id']
+        image = android_access.WIRE['Image']
+        device = AsyncMock()
+        device.screenshot.return_value = image(format=android_access.WIRE['ImageFormat'](width=1080, height=1920))
+        closed = asyncio.Event()
+
+        async def frames():
+            try:
+                # One burst, then a static display. There is no later frame to trigger a flush.
+                yield image(image=b'black')
+                yield image(image=b'waking')
+                yield image(image=b'awake')
+                yield image()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        @asynccontextmanager
+        async def connect(*args):
+            device.frames = frames
+            yield device
+
+        app = server.create_app(manager)
+        app.cleanup_ctx.remove(server.admin_site)
+        with patch.object(android_access, 'connect', connect):
+            async with TestClient(TestServer(app)) as client:
+                origin = str(client.make_url('/')).rstrip('/')
+                async with await client.ws_connect(f'/api/endpoints/{ident}/android/display', origin=origin) as ws:
+                    self.assertEqual(await ws.receive_json(timeout=2), {'width': 1080, 'height': 1920, 'rotation': 0})
+                    self.assertEqual(await ws.receive_bytes(timeout=2), b'black')
+                    self.assertEqual(await ws.receive_bytes(timeout=2), b'awake')
+                await asyncio.wait_for(closed.wait(), 2)
+
+    async def test_wake_uses_android_wake_only_key_and_preserves_power_toggle(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manager = VMManager(state=root / 'state', media=root)
+        ident = manager.create_endpoint('Android fixture', 'android')['id']
+        (root / 'android.token').write_text('fixture')
+        with (patch.object(android_access, 'service_socket', return_value=root / 'service.sock'),
+              patch.object(manager, 'docker') as docker, patch.object(android_access.Android, 'call', new_callable=AsyncMock) as rpc):
+            async with android_access.connect(manager, ident) as device:
+                await device.event({'key': 'WakeUp'})
+                rpc.assert_not_awaited()
+                docker.assert_called_once_with('exec', '--user', '1300:1301', '--env', 'HOME=/home/androidusr',
+                                               manager.endpoint_name(ident), 'adb', 'shell', 'input', 'keyevent',
+                                               'KEYCODE_WAKEUP', timeout=5)
+                await device.event({'key': 'Power'})
+                self.assertEqual(rpc.await_args.args[3].key, 'Power')
+                docker.side_effect = RuntimeError('not ready')
+                with self.assertRaisesRegex(ValueError, '画面'):
+                    await device.event({'key': 'WakeUp'})
+                self.assertEqual(rpc.await_count, 1)
+
+    async def test_power_query_and_wake_work_without_frames(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manager = VMManager(state=root / 'state', media=root)
+        ident = manager.create_endpoint('Android fixture', 'android')['id']
+        (root / 'android.token').write_text('fixture')
+        app = server.create_app(manager)
+        app.cleanup_ctx.remove(server.admin_site)
+
+        async def stalled_frames(device):
+            await asyncio.Event().wait()
+            yield
+
+        with (patch.object(android_access, 'service_socket', return_value=root / 'service.sock'),
+              patch.object(android_access.Android, 'frames', stalled_frames),
+              patch.object(manager, 'docker') as docker):
+            docker.side_effect = ['  mWakefulness=Asleep\n  mWakefulnessChanging=false', '',
+                                  'mWakefulness=Awake', RuntimeError('booting'), 'unrecognized']
+            async with TestClient(TestServer(app)) as client:
+                origin = str(client.make_url('/')).rstrip('/')
+                ws = await client.ws_connect(f'/api/endpoints/{ident}/android/display', origin=origin)
+                async with ws:
+                    self.assertFalse(docker.called)
+                    for expected in (False, True, None, None):
+                        await ws.send_json({'op': 'display_state'})
+                        self.assertEqual(await ws.receive_json(timeout=2), {'awake': expected})
+                        if expected is False:
+                            await ws.send_json({'key': 'WakeUp'})
+
     async def test_apk_endpoint_rejects_invalid_filename(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         manager = VMManager(state=root / 'state', media=root)

@@ -14,6 +14,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 
@@ -71,6 +73,26 @@ def _verified_token(connection):
     return token.decode('ascii')
 
 
+def _verified_certificate(connection):
+    cert = Path(connection['cert_file']).read_bytes()
+    if not compare_digest(hashlib.sha256(cert).hexdigest(), connection['cert_hash']):
+        raise ValueError('The published certificate changed')
+    return cert
+
+
+def sse_certificate():
+    """Export only the active service's leaf certificate and its DER fingerprint."""
+    try:
+        connection = _live_publication()
+        if connection is None:
+            return None
+        # The verified PEM file may also contain a private key or a certificate chain.
+        leaf = x509.load_pem_x509_certificate(_verified_certificate(connection))
+        return leaf.public_bytes(serialization.Encoding.PEM), leaf.fingerprint(hashes.SHA256()).hex()
+    except (OSError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def sse_connection(reveal=False):
     try:
         connection = _live_publication()
@@ -97,9 +119,7 @@ def _connection_settings():
     token = _verified_token(connection)
     if len(token) < 32 or any(not 32 < ord(char) < 127 for char in token):
         raise ValueError('Invalid SSE credential')
-    cert = Path(connection['cert_file']).read_bytes()
-    if not compare_digest(hashlib.sha256(cert).hexdigest(), connection['cert_hash']):
-        raise ValueError('The published certificate changed')
+    cert = _verified_certificate(connection)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.load_verify_locations(cadata=cert.decode('ascii'))
     tls.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN

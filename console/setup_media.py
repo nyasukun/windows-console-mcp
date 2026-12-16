@@ -34,6 +34,8 @@ def account_answer_file(path, username):
     shell = root.find("./settings[@pass='oobeSystem']/component[@name='Microsoft-Windows-Shell-Setup']", ns)
     # Keep the existing first-logon helper and let Windows handle the remaining setup pages.
     oobe = ET.SubElement(shell, 'OOBE')
+    # A VM with an isolated virtual NIC still gets the network setup page.
+    ET.SubElement(oobe, 'HideWirelessSetupInOOBE').text = 'true'
     ET.SubElement(oobe, 'HideOnlineAccountScreens').text = 'true'
     accounts = ET.SubElement(ET.SubElement(shell, 'UserAccounts'), 'LocalAccounts')
     account = ET.SubElement(accounts, 'LocalAccount', {f'{{{WCM}}}action': 'add'})

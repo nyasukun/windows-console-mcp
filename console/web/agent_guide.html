@@ -19,12 +19,18 @@
       <div id="agent-operate">
         <pre id="prompt-operate"></pre>
         <button type="button" data-copy="prompt-operate">画面確認の指示をコピー</button>
+        <details>
+          <summary>Windows とファイルをやり取りする</summary>
+          <p>手元のファイルは Windows 画面にドロップすると「ダウンロード」に保存されます。</p>
+          <p>MCP からは同じ vm_id で file_begin_download、file_write_chunk、file_publish、file_deliver の順に呼びます。保存先は file_deliver が返します。</p>
+          <p>受け取りには file_request_upload の URL を Windows 内で開き、ファイルを選択します。file_status で完了を確認して file_read_chunk で読み出し、受け渡し後は file_discard で転送データを削除します。</p>
+        </details>
       </div>
     </section>
     <section>
       <h3>MCPを接続する</h3>
       <details id="sse-guide" open>
-        <summary>SSE 接続</summary>
+        <summary>SSE 接続・Streamable HTTP</summary>
         <p id="sse-status" aria-live="polite">接続先を確認しています。</p>
         <div id="sse-details" hidden>
           <p>接続先 URL</p>
@@ -36,12 +42,24 @@
             <pre id="sse-token"></pre>
             <button type="button" data-copy="sse-token">トークンをコピー</button>
           </div>
-          <p>MCPクライアントで SSE を選択し、上の URL と <code>Authorization: Bearer &lt;トークン&gt;</code> を設定します。クライアント側でサーバー証明書を信頼してください。</p>
+          <p>従来の SSE では上の URL と <code>Authorization: Bearer &lt;トークン&gt;</code> を設定します。Streamable HTTP も同じポートで利用できます。</p>
+          <p><a href="/api/mcp/sse/certificate" download="windows-console-mcp.pem">公開証明書をダウンロード（PEM）</a></p>
           <details>
-            <summary>OpenCode の SSE 設定</summary>
-            <p>SSEに対応するOpenCodeで、クライアントの環境変数 <code>WINDOWS_CONSOLE_MCP_TOKEN</code> にトークンを設定します。</p>
+            <summary>OpenCode 2.x の接続設定</summary>
+            <p>既存の設定では認証ヘッダーを維持し、接続先に <code>/mcp</code> を指定します。以下の例では OpenCode のサービスから読める環境変数 <code>WINDOWS_CONSOLE_MCP_TOKEN</code> を使います。</p>
             <pre id="sse-opencode"></pre>
-            <button type="button" data-copy="sse-opencode">OpenCodeのSSE設定をコピー</button>
+            <button type="button" data-copy="sse-opencode">OpenCode 2.x の設定をコピー</button>
+            <p>Mac で接続できない場合は「プライバシーとセキュリティ」の「ローカルネットワーク」で OpenCode を許可し、⌘Q で終了します。</p>
+            <p id="sse-mac-status" aria-live="polite"></p>
+            <div id="sse-mac" hidden>
+              <p>Mac のターミナルで次のコマンドを実行します。公開証明書の SHA-256 を照合し、OpenCode のサービスに証明書と直接接続先を設定して再起動します。トークンは変更しません。</p>
+              <button type="button" data-copy="sse-mac-command">Mac 用の接続コマンドをコピー</button>
+              <details><summary>コマンドを確認</summary><pre id="sse-mac-command"></pre></details>
+              <p><strong>EHOSTUNREACH が続く場合</strong>は、作業を保存して OpenCode を終了します。次のコマンドを macOS の「ターミナル」で実行すると、証明書を検証し、トークンなしの HTTP 401 を確認してから、OpenCode サービスを停止してこのターミナルで起動します。証明書とプロキシの設定はこの起動にだけ適用します。</p>
+              <button type="button" data-copy="sse-mac-foreground">ターミナルでの起動コマンドをコピー</button>
+              <details><summary>起動コマンドを確認</summary><pre id="sse-mac-foreground"></pre></details>
+              <p>ターミナルを開いたままアプリを開き、同じプロジェクトで接続を確認します。使い終わったらアプリを終了し、ターミナルで Control+C を押します。</p>
+            </div>
           </details>
         </div>
       </details>

@@ -1,9 +1,10 @@
-import {api, base, socket} from './endpoint.js';
+import {api, base, hermesHasFocus, shareHermesFocus, socket} from './endpoint.js';
 import {installMedia} from './device_media.js';
 import {frameSurface} from './frame_surface.js';
 import {startupLogs} from './startup_logs.js';
 import {bindTextInput} from './text_input.js';
 import {followWalkthrough} from './walkthrough.js';
+import {registerSurface} from './hermes_surface.js';
 
 const tabs = document.querySelector('#tabs');
 const status = document.querySelector('#status');
@@ -28,6 +29,7 @@ let importTab;
 let resizeTimer, lastViewport;
 let historyControls = {}, navigationPending = false, historyRequest = 0;
 const textInput = bindTextInput(input, sendText, keyboardInput);
+shareHermesFocus(input, textInput.suspend, () => input.focus({preventScroll: true}));
 const stopMediaInputs = installMedia(document.querySelector('#media-controls'), {guestTab() {
   if (!active || connection?.readyState !== WebSocket.OPEN || !/^https?:\/\//i.test(address.value)) {
     throw Error('対象のサイトをChromeタブで開いてください');
@@ -67,7 +69,10 @@ function selectTab(id) {
   if (id === active && connection?.readyState <= WebSocket.OPEN) return;
   stopMediaInputs();
   textInput.cancel();
+  heldKeys.clear();
   active = id;
+  if (id) document.body.dataset.tabId = id;
+  else delete document.body.dataset.tabId;
   followDemo(id ? base + '/browser/tabs/' + id + '/walkthrough' : null);
   historyControls = {};
   paintNavigation();
@@ -195,7 +200,7 @@ document.querySelector('#new-tab').onclick = async () => {
     const item = await api('/browser/tabs', 'POST');
     selectTab(item.id);
     address.value = '';
-    address.focus();
+    if (!hermesHasFocus()) address.focus();
     await refreshTabs();
   } catch (error) { note(error.message); }
 };
@@ -208,7 +213,7 @@ document.querySelector('#address-form').onsubmit = async event => {
   try {
     if (active) await api('/browser/tabs/' + active, 'PUT', {url});
     else selectTab((await api('/browser/tabs', 'POST', {url})).id);
-    input.focus({preventScroll: true});
+    if (!hermesHasFocus()) input.focus({preventScroll: true});
     await refreshTabs();
   } catch (error) { note(error.message); }
 };
@@ -417,10 +422,20 @@ frame.onwheel = event => {
 };
 
 const physical = event => event.key.length !== 1 || event.ctrlKey || event.altKey || event.metaKey;
+const heldKeys = new Map();
+input.addEventListener('blur', () => {
+  for (const key of heldKeys.values()) send({...key, type: 'keyUp', modifiers: 0});
+  heldKeys.clear();
+});
 function key(event, type) {
-  if (!physical(event) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v')) return;
+  // A key that closed Hermes (e.g. Escape) may be released over the guest.
+  if (type === 'keyUp') {
+    if (!heldKeys.delete(event.code)) return;
+  } else if (!physical(event) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v')) return;
   event.preventDefault();
-  send({type, key: event.key, code: event.code, keyCode: event.keyCode, modifiers: modifiers(event)});
+  const data = {type, key: event.key, code: event.code, keyCode: event.keyCode, modifiers: modifiers(event)};
+  if (type === 'rawKeyDown') heldKeys.set(event.code, data);
+  send(data);
 }
 function keyboardInput(event, type) {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c') {
@@ -433,6 +448,39 @@ function keyboardInput(event, type) {
 function sendText(text) {
   for (const chunk of text.match(/[\s\S]{1,2000}/gu) || []) send({type: 'text', text: chunk});
 }
+
+const keyCodes = {Backspace:8, Tab:9, Enter:13, Escape:27, Space:32, PageUp:33, PageDown:34,
+  End:35, Home:36, ArrowLeft:37, ArrowUp:38, ArrowRight:39, ArrowDown:40, Insert:45, Delete:46};
+const modifierBits = {Alt:1, Control:2, Meta:4, Shift:8};
+const pixels = ({x, y}) => ({x:x * frame.width, y:y * frame.height});
+registerSurface(() => ({
+  socket: connection, element: frame, ready: Boolean(active), geometry: lastViewport,
+  busy: heldKeys.size || frame.matches(':active') || input.classList.contains('preedit'),
+  type: (text, send) => send({type:'text', text}),
+  key(chord, send) {
+    const key = chord.pop();
+    const modifiers = chord.reduce((bits, name) => bits | modifierBits[name], 0);
+    let keyCode = keyCodes[key], code = key;
+    if (/^[a-z0-9]$/i.test(key)) {
+      if (!modifiers) return send({type:'text', text:key});
+      keyCode = key.toUpperCase().charCodeAt(0);
+      code = (/\d/.test(key) ? 'Digit' : 'Key') + key.toUpperCase();
+    } else if (/^F([1-9]|1[0-2])$/.test(key)) keyCode = 111 + Number(key.slice(1));
+    if (!Number.isInteger(keyCode)) throw Error('未対応のキーです。');
+    const event = {code, key:key === 'Space' ? ' ' : key, keyCode, modifiers};
+    send({...event, type:'rawKeyDown'});
+    send({...event, type:'keyUp'});
+  },
+  pointer(phase, at, right, clickCount) {
+    const type = {down:'mousePressed', move:'mouseMoved', up:'mouseReleased'}[phase];
+    const button = right ? 'right' : 'left';
+    return {...pixels(at), type, button, clickCount, buttons:phase === 'up' ? 0 : buttonMask[button]};
+  },
+  scroll(at, delta, send) {
+    send({...pixels(at), type:'mouseWheel', deltaX:0, deltaY:delta});
+  }
+}));
+
 async function pollTabs() {
   await refreshTabs();
   await refreshNavigation();

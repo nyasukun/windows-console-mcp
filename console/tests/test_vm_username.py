@@ -55,6 +55,7 @@ class WindowsSetupUser(unittest.TestCase):
         self.assertIsNone(shell.find('.//Password', ns))
         self.assertIsNone(shell.find('AutoLogon', ns))
         self.assertEqual(shell.findtext('OOBE/HideOnlineAccountScreens', namespaces=ns), 'true')
+        self.assertEqual(shell.findtext('OOBE/HideWirelessSetupInOOBE', namespaces=ns), 'true')
         self.assertIn('install.cmd', shell.findtext('.//CommandLine', namespaces=ns))
 
         other = self.manager.create_vm('Default', self.template)
@@ -65,6 +66,16 @@ class WindowsSetupUser(unittest.TestCase):
     def test_unicode_account_is_encoded_as_xml_text(self):
         path = build_setup_iso(self.root, username='月 & 星')
         self.assertEqual(ET.fromstring(answer_file(path)).findtext('.//{*}Name'), '月 & 星')
+
+    def test_installer_can_discover_answer_file_without_selecting_a_disk(self):
+        ns = {'': 'urn:schemas-microsoft-com:unattend'}
+        for username in (None, 'Luna'):
+            xml = ET.fromstring(answer_file(build_setup_iso(self.root, username=username)))
+            setup = xml.find("./settings[@pass='windowsPE']/component[@name='Microsoft-Windows-Setup']", ns)
+            self.assertIsNotNone(setup)
+            self.assertEqual(setup.findtext('EnableFirewall', namespaces=ns), 'true')
+            self.assertIsNone(setup.find('DiskConfiguration', ns))
+            self.assertIsNone(setup.find('ImageInstall', ns))
 
     def test_invalid_names_do_not_create_inventory_records(self):
         for username in ('', '   ', '...', 'a' * 21, 'guest', 'Administrator', 'NONE',
